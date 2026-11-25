@@ -168,7 +168,7 @@ Obsidian Tasks と同じ書式です。
 `Send → Settings…` を開きます。
 
 - **Presets**: 送信先ごとの設定です。URL、メソッド、ヘッダー、ボディのテンプレート、レスポンスの取り込み方を決めます。
-- **Tokens**: API キーなどの秘密情報です。`{{tokens.名前}}` で参照できます。値はマスク表示され、設定ファイルには書かれず OS の資格情報ストアに保存されます。
+- **Tokens**: API キーなどの秘密情報です。`{{tokens.名前}}` で参照できます。値はマスク表示され、OS の資格情報ストア（Windows 資格情報マネージャー / macOS キーチェーン / Linux Secret Service）に保存されます。Linux では、トークンがあるときにキーリングのロック解除を求められることがあります。資格情報ストアが使えない場合は、値が `~/.kotoshelf/config.json` に平文で残ります（ステータスバーで知らせます）。Linux でビルドするには `libdbus-1-dev` と `pkg-config` が必要です。
 
 プリセットは `~/.kotoshelf/config.json` に保存されます。サンプルは [`examples/api-preset.example.json`](examples/api-preset.example.json) です。
 

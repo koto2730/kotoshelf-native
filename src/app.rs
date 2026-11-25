@@ -264,6 +264,15 @@ pub struct KotoshelfApp {
     kotoshelf_dir_policy: KotoshelfDirPolicy,
     /// Modal dialog state asking the user before creating `.kotoshelf/` and adding it to `.gitignore` in a Git workspace.
     gitignore_confirm_dialog: Option<GitignoreConfirmDialogState>,
+    /// Tracks whether left/right Super (Meta / Win) modifier key is currently held down,
+    /// so `raw_input_hook` can prevent `egui` from absorbing `Super + <key>` combinations
+    /// (e.g. Linux input-method switching shortcuts) as plain text or unmodified key presses.
+    super_left_down: bool,
+    super_right_down: bool,
+    /// When `true`, suppresses `PlatformOutput::ime` and editable AccessKit role while keeping
+    /// `egui` keyboard focus on the editor so the Linux on-screen keyboard stays hidden without
+    /// losing hardware-keyboard focus. Toggled by right-clicking in the editor or via the status bar.
+    osk_hidden: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -729,13 +738,15 @@ fn editor_id(tab_id: u64) -> egui::Id {
 impl KotoshelfApp {
     pub fn new() -> Self {
         let config = ssh::load_app_config();
-        let (tokens, need_config_save) = crate::secure_tokens::sync_tokens_on_load(config.tokens.clone());
-        if need_config_save {
-            let updated_config = ssh::AppConfig {
-                tokens: config.tokens.iter().map(|(k, _)| (k.clone(), String::new())).collect(),
-                ..config.clone()
-            };
-            let _ = ssh::save_app_config(&updated_config);
+        let tokens = crate::secure_tokens::sync_tokens_on_load(config.tokens.clone());
+        // Plain-text tokens in the file are moved to the keyring; any that
+        // can't be stored stay in the file.
+        if config.tokens.values().any(|v| !v.is_empty()) {
+            let disk_tokens = crate::secure_tokens::prepare_tokens_for_save(&tokens);
+            if disk_tokens != config.tokens {
+                let updated_config = ssh::AppConfig { tokens: disk_tokens, ..config.clone() };
+                let _ = ssh::save_app_config(&updated_config);
+            }
         }
         let theme_selection = crate::theme::load_selected();
         let font_config = crate::fonts::load_config();
@@ -806,6 +817,9 @@ impl KotoshelfApp {
             wiki_target_set_ready: false,
             kotoshelf_dir_policy: KotoshelfDirPolicy::Undecided,
             gitignore_confirm_dialog: None,
+            super_left_down: false,
+            super_right_down: false,
+            osk_hidden: false,
         }
     }
 
@@ -2899,7 +2913,8 @@ pub(crate) fn resolve_media_uri(
                 .filter(|t| !t.key.trim().is_empty())
                 .map(|t| (t.key, t.value))
                 .collect();
-            let (resolved_tokens, config_tokens) = crate::secure_tokens::prepare_tokens_for_save(&raw_tokens);
+            let config_tokens = crate::secure_tokens::prepare_tokens_for_save(&raw_tokens);
+            let kept_in_file = config_tokens.values().any(|v| !v.is_empty());
             let config = ssh::AppConfig {
                 presets: dialog.presets.clone(),
                 tokens: config_tokens,
@@ -2908,9 +2923,15 @@ pub(crate) fn resolve_media_uri(
             if let Err(e) = ssh::save_app_config(&config) {
                 self.status = format!("Failed to save settings: {e}");
             } else {
+                // Only after the config is saved, so nothing is lost if it fails.
+                crate::secure_tokens::delete_cleared_tokens(&self.tokens, &raw_tokens);
                 self.presets = dialog.presets;
-                self.tokens = resolved_tokens;
-                self.status = "Settings saved securely".to_string();
+                self.tokens = raw_tokens;
+                self.status = if kept_in_file {
+                    "Settings saved, but the OS keyring is unavailable: tokens are in the config file.".to_string()
+                } else {
+                    "Settings saved securely".to_string()
+                };
             }
             self.settings_dialog = None;
         } else if close_dialog {
@@ -4039,6 +4060,11 @@ pub(crate) fn resolve_media_uri(
 }
 
 impl eframe::App for KotoshelfApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(not(target_os = "macos"))]
+        self.filter_super_key_events(raw_input);
+    }
+
     /// A live agent (and the local `ssh` child keeping it alive) would
     /// otherwise outlive the app as an orphan process - Windows doesn't
     /// kill child processes when their parent exits, and relying on
@@ -5626,6 +5652,18 @@ impl eframe::App for KotoshelfApp {
                         ui.separator();
                     }
                     ui.label(format!("{:.0}%", ui.ctx().zoom_factor() * 100.0));
+                    if cfg!(target_os = "linux") || self.osk_hidden {
+                        ui.separator();
+                        let osk_label = if self.osk_hidden { "⌨ OSK: Off" } else { "⌨ OSK: On" };
+                        if ui
+                            .small_button(osk_label)
+                            .on_hover_text("スクリーンキーボード表示の切り替え (エディタ内の右クリックでも切り替え可能)")
+                            .clicked()
+                        {
+                            self.osk_hidden = !self.osk_hidden;
+                            self.focus_pending = true;
+                        }
+                    }
                 });
             });
         });
@@ -5848,10 +5886,118 @@ impl eframe::App for KotoshelfApp {
         });
 
         self.show_image_viewer_dialog(ui.ctx());
+        self.finalize_ime_and_osk_output(ui.ctx());
     }
 }
 
 impl KotoshelfApp {
+    /// Filters out normal key presses and text events while the `Super` (`Meta` / `Win`)
+    /// modifier key is held down.
+    ///
+    /// `egui-winit` ignores `ModifiersState::SUPER` on Linux (mapping `mac_cmd` and `command`
+    /// only on macOS), so pressing an OS / IME shortcut such as `Super + Space` or
+    /// `Super + <key>` arrives in `egui` with `Modifiers::NONE` plus an `Event::Text` payload,
+    /// causing `TextEdit` and app keybindings to absorb the key press instead of leaving the
+    /// combination untouched for the input method.
+    pub(crate) fn filter_super_key_events(&mut self, raw_input: &mut egui::RawInput) {
+        if !raw_input.focused {
+            self.super_left_down = false;
+            self.super_right_down = false;
+        }
+        let mut super_held_in_batch = self.super_left_down || self.super_right_down;
+        for event in &raw_input.events {
+            if let egui::Event::Key { key, physical_key, pressed: true, .. } = event {
+                if *key == egui::Key::SuperLeft
+                    || *physical_key == Some(egui::Key::SuperLeft)
+                    || *key == egui::Key::SuperRight
+                    || *physical_key == Some(egui::Key::SuperRight)
+                {
+                    super_held_in_batch = true;
+                }
+            }
+        }
+        raw_input.events.retain(|event| match event {
+            egui::Event::WindowFocused(false) => {
+                self.super_left_down = false;
+                self.super_right_down = false;
+                super_held_in_batch = false;
+                true
+            }
+            egui::Event::Key { key, physical_key, pressed, .. } => {
+                let is_super_left =
+                    *key == egui::Key::SuperLeft || *physical_key == Some(egui::Key::SuperLeft);
+                let is_super_right =
+                    *key == egui::Key::SuperRight || *physical_key == Some(egui::Key::SuperRight);
+                if is_super_left {
+                    self.super_left_down = *pressed;
+                    if *pressed {
+                        super_held_in_batch = true;
+                    }
+                    return true;
+                }
+                if is_super_right {
+                    self.super_right_down = *pressed;
+                    if *pressed {
+                        super_held_in_batch = true;
+                    }
+                    return true;
+                }
+                let is_other_modifier = matches!(
+                    *key,
+                    egui::Key::ShiftLeft
+                        | egui::Key::ShiftRight
+                        | egui::Key::ControlLeft
+                        | egui::Key::ControlRight
+                        | egui::Key::AltLeft
+                        | egui::Key::AltRight
+                );
+                if !is_other_modifier
+                    && (self.super_left_down || self.super_right_down || super_held_in_batch)
+                {
+                    return false;
+                }
+                true
+            }
+            egui::Event::Text(_) => {
+                !(self.super_left_down || self.super_right_down || super_held_in_batch)
+            }
+            _ => true,
+        });
+    }
+
+    /// Post-processes `PlatformOutput::ime` and AccessKit state at the end of each UI pass:
+    /// 1. When `self.osk_hidden` is `true`, suppresses `PlatformOutput::ime` (so `egui-winit`
+    ///    calls `window.set_ime_allowed(false)` / `zwp_text_input_v3::disable()`) and overrides
+    ///    the focused widget's AccessKit role to `GenericContainer` so Linux on-screen keyboards
+    ///    stay hidden while `egui` keeps keyboard focus on the editor for hardware typing.
+    /// 2. When `self.osk_hidden` is `false`, forwards `ime.cursor_rect` into `ime.rect` so
+    ///    `egui-winit` (which reads `ime.rect`) positions the IME candidate area at the caret
+    ///    and only detects a rect change when the caret actually moves.
+    /// 3. On Linux, clears `InputState::events` after all widgets have processed them so
+    ///    `egui-winit`'s `!i.events.is_empty()` check does not trigger a 60fps Wayland
+    ///    `set_ime_cursor_area` (`zwp_text_input_v3::commit` -> `Done` -> `Preedit("")`) loop.
+    pub(crate) fn finalize_ime_and_osk_output(&self, ctx: &egui::Context) {
+        if self.osk_hidden {
+            ctx.output_mut(|o| {
+                o.ime = None;
+            });
+            if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+                ctx.accesskit_node_builder(focused_id, |node| {
+                    node.set_role(egui::accesskit::Role::GenericContainer);
+                });
+            }
+        } else {
+            ctx.output_mut(|o| {
+                if let Some(ime) = &mut o.ime {
+                    ime.rect = ime.cursor_rect;
+                }
+            });
+        }
+        #[cfg(target_os = "linux")]
+        {
+            ctx.input_mut(|i| i.events.clear());
+        }
+    }
     /// Renders a single editor pane for `self.tabs[i]` (used both in normal
     /// single-tab mode and for each column in side-by-side split view).
     fn show_editor_pane(&mut self, ui: &mut egui::Ui, i: usize) {
@@ -6331,6 +6477,25 @@ impl KotoshelfApp {
                         state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(end_char))));
                         egui::TextEdit::store_state(ui.ctx(), id, state);
                     }
+                }
+                // Right-clicking inside the editor (either on the text lines or on the
+                // bottom overscroll area of a new/short note) must NOT surrender keyboard
+                // focus from the editor, and toggles on-screen keyboard suppression so the
+                // user can dismiss the OSK while continuing to type.
+                let secondary_down_in_editor = (output.response.hovered() || bottom_resp.hovered())
+                    && ui.input(|inp| inp.pointer.button_pressed(egui::PointerButton::Secondary));
+                if editor_focused && secondary_down_in_editor {
+                    output.response.request_focus();
+                }
+                if output.response.secondary_clicked() || bottom_resp.secondary_clicked() {
+                    self.active = Some(i);
+                    output.response.request_focus();
+                    self.osk_hidden = !self.osk_hidden;
+                    self.status = if self.osk_hidden {
+                        "Screen keyboard hidden (right-click editor or click OSK in status bar to show)".to_string()
+                    } else {
+                        "Screen keyboard enabled".to_string()
+                    };
                 }
 
                 // Click detection:
@@ -8211,6 +8376,136 @@ mod tests {
         assert_eq!(after_same_day, "# User Edited Today\n");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn super_key_combinations_are_not_absorbed_as_text_or_normal_keys() {
+        let mut app = KotoshelfApp::new();
+
+        // 1. Pressing SuperLeft + Space (with Event::Text(" ")) in the same or subsequent frames
+        let mut raw = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::SuperLeft,
+                    physical_key: Some(egui::Key::SuperLeft),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: Some(egui::Key::Space),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text(" ".to_string()),
+            ],
+            ..Default::default()
+        };
+        app.filter_super_key_events(&mut raw);
+        assert!(app.super_left_down);
+        assert!(
+            !raw.events.iter().any(|e| matches!(
+                e,
+                egui::Event::Key { key: egui::Key::Space, .. } | egui::Event::Text(_)
+            )),
+            "Super+Space must not leak Key::Space or Event::Text into egui"
+        );
+
+        // 2. Next frame while SuperLeft is still held: pressing 'J' is also filtered out
+        let mut raw_held = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::J,
+                    physical_key: Some(egui::Key::J),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("j".to_string()),
+                egui::Event::Key {
+                    key: egui::Key::SuperLeft,
+                    physical_key: Some(egui::Key::SuperLeft),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        app.filter_super_key_events(&mut raw_held);
+        assert!(!app.super_left_down);
+        assert!(
+            !raw_held.events.iter().any(|e| matches!(
+                e,
+                egui::Event::Key { key: egui::Key::J, .. } | egui::Event::Text(_)
+            )),
+            "Super+J while Super is held must not be absorbed by egui"
+        );
+
+        // 3. After SuperLeft is released, normal typing passes through untouched
+        let mut raw_after = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: Some(egui::Key::A),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("a".to_string()),
+            ],
+            ..Default::default()
+        };
+        app.filter_super_key_events(&mut raw_after);
+        assert_eq!(raw_after.events.len(), 2);
+    }
+
+    #[test]
+    fn osk_hidden_suppresses_platform_ime_output_while_keeping_editor_focus() {
+        let mut app = KotoshelfApp::new();
+        let ctx = egui::Context::default();
+        let edit_id = egui::Id::new("editor_test");
+        let mut text = "hello".to_string();
+
+        // 1. Normal mode (`osk_hidden = false`): TextEdit is focused, IME output is `Some`, `rect` is synced to `cursor_rect`
+        let mut out_normal = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let out = egui::TextEdit::multiline(&mut text).id(edit_id).show(ui);
+            out.response.request_focus();
+        });
+        out_normal.textures_delta.clear();
+
+        let mut out_normal2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _out = egui::TextEdit::multiline(&mut text).id(edit_id).show(ui);
+            app.finalize_ime_and_osk_output(ui.ctx());
+        });
+        out_normal2.textures_delta.clear();
+        assert!(ctx.memory(|m| m.has_focus(edit_id)));
+        let ime = out_normal2
+            .platform_output
+            .ime
+            .expect("IME should remain enabled when osk_hidden is false");
+        assert_eq!(ime.rect, ime.cursor_rect);
+
+        // 2. OSK hidden mode (`osk_hidden = true`): `PlatformOutput::ime` becomes `None`, while `edit_id` keeps focus
+        app.osk_hidden = true;
+        let mut out_hidden = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _out = egui::TextEdit::multiline(&mut text).id(edit_id).show(ui);
+            app.finalize_ime_and_osk_output(ui.ctx());
+        });
+        out_hidden.textures_delta.clear();
+        assert!(
+            ctx.memory(|m| m.has_focus(edit_id)),
+            "Editor must keep keyboard focus when on-screen keyboard is hidden"
+        );
+        assert!(
+            out_hidden.platform_output.ime.is_none(),
+            "PlatformOutput::ime must be suppressed so the on-screen keyboard hides"
+        );
     }
 }
 
