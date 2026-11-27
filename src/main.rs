@@ -9,6 +9,7 @@ mod api;
 mod app;
 mod attachments;
 mod dashboard;
+mod fcitx5;
 mod find;
 mod fonts;
 mod git;

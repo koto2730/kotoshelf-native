@@ -2277,6 +2277,7 @@ dependencies = [
  "trash",
  "windows 0.58.0",
  "winres",
+ "zbus",
 ]
 
 [[package]]

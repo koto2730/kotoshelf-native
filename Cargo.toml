@@ -55,6 +55,9 @@ windows = { version = "0.58", features = [
 ] }
 raw-window-handle = "0.6"
 
+[target."cfg(target_os = \"linux\")".dependencies]
+zbus = "5"
+
 [target."cfg(windows)".build-dependencies]
 winres = "0.1.12"
 
@@ -117,7 +120,7 @@ priority = "optional"
 assets = [
     ["target/release/kotoshelf", "usr/bin/", "755"],
     ["assets/kotoshelf.desktop", "usr/share/applications/", "644"],
-    ["icon.png", "kotoshelf.png", "644"],
+    ["icon.png", "/usr/share/icons/kotoshelf.png", "644"],
 ]
 
 # Linux arm64 (aarch64) 向け deb パッケージ設定 (amd64 と同等の構成)
@@ -129,9 +132,9 @@ section = "editors"
 priority = "optional"
 assets = [
     # aarch64 向けクロスコンパイルバイナリのパス
-    ["target/aarch64-unknown-linux-gnu/release/kotoshelf", "usr/bin/", "755"],
+    ["target/release/kotoshelf", "usr/bin/", "755"],
     ["assets/kotoshelf.desktop", "usr/share/applications/", "644"],
-    ["icon.png", "kotoshelf.png", "644"],
+    ["icon.png", "/usr/share/icons/kotoshelf.png", "644"],
 ]
 
 [package.metadata.deb.variants.aarch64]
@@ -142,8 +145,8 @@ section = "editors"
 priority = "optional"
 assets = [
     # aarch64 向けクロスコンパイルバイナリのパス
-    ["target/aarch64-unknown-linux-gnu/release/kotoshelf", "usr/bin/", "755"],
+    ["target/release/kotoshelf", "usr/bin/", "755"],
     ["assets/kotoshelf.desktop", "usr/share/applications/", "644"],
-    ["icon.png", "kotoshelf.png", "644"],
+    ["icon.png", "/usr/share/icons/kotoshelf.png", "644"],
 ]
 

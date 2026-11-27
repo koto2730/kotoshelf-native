@@ -246,6 +246,8 @@ pub struct KotoshelfApp {
     git_commit_focus_pending: bool,
     #[cfg(windows)]
     ime_keeper: crate::ime_win::ImeKeeper,
+    #[cfg(target_os = "linux")]
+    fcitx5_bridge: crate::fcitx5::Fcitx5Bridge,
     /// Remembers the user's last "Push to remote" checkbox state across commits within the session.
     git_push_default: bool,
     /// Receiver for an in-flight background `git add -A && git commit (&& git push)` task.
@@ -808,6 +810,8 @@ impl KotoshelfApp {
             git_commit_focus_pending: false,
             #[cfg(windows)]
             ime_keeper: Default::default(),
+            #[cfg(target_os = "linux")]
+            fcitx5_bridge: crate::fcitx5::Fcitx5Bridge::new(),
             git_push_default: false,
             git_pending: None,
             last_zoom_factor: 1.0,
@@ -4060,7 +4064,15 @@ pub(crate) fn resolve_media_uri(
 }
 
 impl eframe::App for KotoshelfApp {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(target_os = "linux")]
+        {
+            let super_down_before = self.super_left_down || self.super_right_down;
+            self.fcitx5_bridge
+                .process_raw_input(ctx, raw_input, super_down_before);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = ctx;
         #[cfg(not(target_os = "macos"))]
         self.filter_super_key_events(raw_input);
     }
@@ -5976,7 +5988,12 @@ impl KotoshelfApp {
     /// 3. On Linux, clears `InputState::events` after all widgets have processed them so
     ///    `egui-winit`'s `!i.events.is_empty()` check does not trigger a 60fps Wayland
     ///    `set_ime_cursor_area` (`zwp_text_input_v3::commit` -> `Done` -> `Preedit("")`) loop.
-    pub(crate) fn finalize_ime_and_osk_output(&self, ctx: &egui::Context) {
+    pub(crate) fn finalize_ime_and_osk_output(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        {
+            let caret_rect = ctx.output(|o| o.ime.as_ref().map(|ime| ime.cursor_rect));
+            self.fcitx5_bridge.update_cursor_rect_and_focus(ctx, caret_rect);
+        }
         if self.osk_hidden {
             ctx.output_mut(|o| {
                 o.ime = None;
