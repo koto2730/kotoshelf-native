@@ -286,7 +286,7 @@ pub fn render_task_by_priority(
 /// in `content` using the supplied list of `tasks` and base date `today`.
 pub fn expand_task_queries(content: &str, tasks: &[DueTask], today: NaiveDate) -> String {
     let re = Regex::new(
-        r"(?:-\s*)?\{\{\s*task(?:(?:\s*\(\s*([^)]+?)\s*\))|(?::\s*([a-zA-Z0-9_\-+:]+?)(?:\s*\(\s*([^)]+?)\s*\))?))?\s*\}\}"
+        r"(?:-[ \t]*)?\{\{[ \t]*task(?:(?:[ \t]*\([ \t]*([^)]+?)[ \t]*\))|(?::[ \t]*([a-zA-Z0-9_\-+:]+?)(?:[ \t]*\([ \t]*([^)]+?)[ \t]*\))?))?[ \t]*\}\}"
     ).unwrap();
     re.replace_all(content, |caps: &regex::Captures| {
         let (priority_arg, date_arg) = if let Some(date_paren) = caps.get(1) {

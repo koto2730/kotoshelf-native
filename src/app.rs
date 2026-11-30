@@ -2657,21 +2657,153 @@ pub(crate) fn resolve_media_uri(
 
     /// Reads `raw_path` (as produced by `list_all_paths`, so already the
     /// right shape for a local absolute path or an SSH relative path),
-    /// expands its `{{placeholder}}`s, and inserts the result at the
-    /// active tab's cursor - the same `insert_at_cursor` drag-and-drop
-    /// attach and "Today's Tasks" already share.
+    /// expands its `{{placeholder}}`s and `[[folder_index...]]` blocks,
+    /// and inserts the result at the active tab's cursor - the same
+    /// `insert_at_cursor` drag-and-drop attach and "Today's Tasks"
+    /// already share.
     fn insert_template(&mut self, ctx: &egui::Context, raw_path: &str) {
         let tab_path =
             if self.ssh_profile.is_some() { TabPath::Ssh(raw_path.to_string()) } else { TabPath::Local(PathBuf::from(raw_path)) };
         match self.fs_read(&tab_path) {
             Ok(content) => {
                 let all_tasks = self.scan_all_tasks().unwrap_or_default();
-                let expanded = templates::expand_with_tasks(&content, chrono::Local::now().naive_local(), &all_tasks);
+                let expanded_tasks =
+                    templates::expand_with_tasks(&content, chrono::Local::now().naive_local(), &all_tasks);
+                let active_path = self.active.and_then(|i| self.tabs.get(i)).and_then(|t| t.path.clone());
+                let expanded = self.expand_folder_indexes_for_note(&expanded_tasks, active_path.as_ref());
                 self.insert_at_cursor(ctx, &expanded);
                 self.status = "Template inserted.".to_string();
             }
             Err(e) => self.status = e,
         }
+    }
+
+    /// Expands `[[folder_index]]`, `[[folder_index_date_sort]]`, `[[folder_index_date_sort_desc]]`,
+    /// and `[[folder_index:folderpath]]` (plus `{{...}}` variants) relative to `target_note_path`'s
+    /// containing folder (or the workspace root if the active note is untitled), excluding
+    /// `target_note_path` itself when enumerating its own folder.
+    pub(crate) fn expand_folder_indexes_for_note(
+        &self,
+        content: &str,
+        target_note_path: Option<&TabPath>,
+    ) -> String {
+        if !content.contains("folder_index") {
+            return content.to_string();
+        }
+        let Some((root, _)) = self.workspace_root() else {
+            return content.to_string();
+        };
+        let base_dir = target_note_path
+            .map(|p| p.parent())
+            .unwrap_or_else(|| root.clone());
+        let self_file_name = target_note_path.map(|p| p.file_name());
+
+        templates::expand_folder_indexes(content, |folder_arg| {
+            let (target_dir, link_prefix): (TabPath, Option<String>) = match folder_arg {
+                None | Some("") => (base_dir.clone(), None),
+                Some(clean_rel) => {
+                    // Try relative to the note's own directory first; if that directory does not
+                    // exist (on local workspaces where we can check immediately) and `base_dir != root`,
+                    // fall back to resolving `clean_rel` from the workspace root.
+                    let candidate = base_dir.join_normalized(clean_rel);
+                    if !candidate.is_within_root(&root) {
+                        return None;
+                    }
+                    match (&candidate, &root) {
+                        (TabPath::Local(cand_p), TabPath::Local(root_p)) => {
+                            if cand_p.is_dir() {
+                                (candidate, Some(clean_rel.to_string()))
+                            } else {
+                                let root_cand = root.join_normalized(clean_rel);
+                                if !root_cand.is_within_root(&root) {
+                                    return None;
+                                }
+                                if let TabPath::Local(rc_p) = &root_cand {
+                                    if rc_p.is_dir() && rc_p != root_p {
+                                        (root_cand, Some(clean_rel.to_string()))
+                                    } else {
+                                        return None;
+                                    }
+                                } else {
+                                    return None;
+                                }
+                            }
+                        }
+                        (TabPath::Ssh(_), TabPath::Ssh(_)) => (candidate, Some(clean_rel.to_string())),
+                        _ => return None,
+                    }
+                }
+            };
+
+            if !target_dir.is_within_root(&root) {
+                return None;
+            }
+            let is_same_dir_as_note = target_dir == base_dir;
+
+            match &target_dir {
+                TabPath::Local(dir_path) => {
+                    let rd = std::fs::read_dir(dir_path).ok()?;
+                    let mut entries = Vec::new();
+                    for entry in rd.flatten() {
+                        let path = entry.path();
+                        if !path.is_file() {
+                            continue;
+                        }
+                        let file_name = entry.file_name().to_string_lossy().into_owned();
+                        if file_name.starts_with('.') {
+                            continue;
+                        }
+                        if is_same_dir_as_note {
+                            if let Some(self_name) = &self_file_name {
+                                if file_name.eq_ignore_ascii_case(self_name) {
+                                    continue;
+                                }
+                            }
+                        }
+                        let created_nanos = std::fs::metadata(&path)
+                            .ok()
+                            .and_then(|m| m.created().or_else(|_| m.modified()).ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos() as i128)
+                            .unwrap_or(0);
+                        let wiki_target =
+                            templates::format_wiki_target_for_file(link_prefix.as_deref(), &file_name);
+                        entries.push(templates::FolderIndexEntry {
+                            file_name,
+                            wiki_target,
+                            created_nanos,
+                        });
+                    }
+                    Some(entries)
+                }
+                TabPath::Ssh(rel_dir) => {
+                    let profile = self.ssh_profile.as_ref()?;
+                    let raw_files =
+                        ssh::list_folder_files_with_ctime(&self.ssh_command_path, profile, rel_dir).ok()?;
+                    let mut entries = Vec::new();
+                    for (file_name, ctime_secs) in raw_files {
+                        if file_name.starts_with('.') {
+                            continue;
+                        }
+                        if is_same_dir_as_note {
+                            if let Some(self_name) = &self_file_name {
+                                if file_name.eq_ignore_ascii_case(self_name) {
+                                    continue;
+                                }
+                            }
+                        }
+                        let wiki_target =
+                            templates::format_wiki_target_for_file(link_prefix.as_deref(), &file_name);
+                        entries.push(templates::FolderIndexEntry {
+                            file_name,
+                            wiki_target,
+                            created_nanos: (ctime_secs as i128) * 1_000_000_000,
+                        });
+                    }
+                    Some(entries)
+                }
+            }
+        })
     }
 
     fn open_settings_dialog(&mut self) {
@@ -3525,7 +3657,8 @@ pub(crate) fn resolve_media_uri(
         };
 
         let due_tasks = self.scan_due_tasks(now.date()).unwrap_or_default();
-        let expanded = crate::templates::expand_with_tasks(&template_content, now, &due_tasks);
+        let expanded_tasks = crate::templates::expand_with_tasks(&template_content, now, &due_tasks);
+        let expanded = self.expand_folder_indexes_for_note(&expanded_tasks, Some(&index_path));
 
         let _ = self.fs_write(&index_path, &expanded);
         if !is_ssh {
@@ -8523,6 +8656,45 @@ mod tests {
             out_hidden.platform_output.ime.is_none(),
             "PlatformOutput::ime must be suppressed so the on-screen keyboard hides"
         );
+    }
+
+    #[test]
+    fn expand_folder_indexes_for_note_excludes_self_and_lists_same_or_child_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "kotoshelf_folder_index_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("notes").join("sub")).unwrap();
+
+        std::fs::write(dir.join("notes").join("index.md"), "# Index\n").unwrap();
+        std::fs::write(dir.join("notes").join("b_note.md"), "B\n").unwrap();
+        std::fs::write(dir.join("notes").join("a_note.md"), "A\n").unwrap();
+        std::fs::write(dir.join("notes").join("sub").join("child1.md"), "C1\n").unwrap();
+        std::fs::write(dir.join("notes").join("sub").join("child2.md"), "C2\n").unwrap();
+
+        let mut app = KotoshelfApp::new();
+        app.open_workspace_at(dir.clone());
+
+        let index_tab_path = crate::TabPath::Local(dir.join("notes").join("index.md"));
+
+        // 1. [[folder_index]] in notes/index.md excludes index.md itself and sorts by name
+        let expanded_same =
+            app.expand_folder_indexes_for_note("[[folder_index]]", Some(&index_tab_path));
+        assert_eq!(expanded_same, "- [[a_note]]\n- [[b_note]]");
+
+        // 2. [[folder_index:sub]] lists files in notes/sub/ with `sub/` prefix
+        let expanded_sub =
+            app.expand_folder_indexes_for_note("[[folder_index:sub]]", Some(&index_tab_path));
+        assert!(expanded_sub.contains("- [[sub/child1]]"));
+        assert!(expanded_sub.contains("- [[sub/child2]]"));
+
+        // 3. Path traversal `[[folder_index:../]]` is rejected and left untouched
+        let expanded_traversal =
+            app.expand_folder_indexes_for_note("[[folder_index:../]]", Some(&index_tab_path));
+        assert_eq!(expanded_traversal, "[[folder_index:../]]");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

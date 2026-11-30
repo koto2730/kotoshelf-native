@@ -949,6 +949,47 @@ pub fn file_mtime_secs(ssh_command_path: &str, profile: &SshProfile, rel_path: &
     run_ssh_capture(ssh_command_path, profile, &script).ok()?.trim().parse().ok()
 }
 
+/// Lists immediate files (non-directories, `-maxdepth 1`) in `rel_dir` (`""` for the workspace root)
+/// along with each file's creation timestamp in Unix seconds (falling back to modification time if
+/// birth time `%W` / `%B` is unavailable or `0`).
+pub fn list_folder_files_with_ctime(
+    ssh_command_path: &str,
+    profile: &SshProfile,
+    rel_dir: &str,
+) -> Result<Vec<(String, i64)>, String> {
+    validate_rel_path(rel_dir)?;
+    let dir = if rel_dir.is_empty() {
+        profile.remote_path.clone()
+    } else {
+        full_path(profile, rel_dir)
+    };
+    let script = format!(
+        "cd {} && find . -mindepth 1 -maxdepth 1 -type f -print | while IFS= read -r p; do \
+         rel=${{p#./}}; \
+         ts=$(stat -c '%W %Y' -- \"$p\" 2>/dev/null | awk '{{if ($1 > 0) print $1; else print $2}}' \
+              || stat -f '%B %m' -- \"$p\" 2>/dev/null | awk '{{if ($1 > 0) print $1; else print $2}}' \
+              || echo 0); \
+         printf '%s\\t%s\\n' \"$ts\" \"$rel\"; \
+         done",
+        shell_quote(&dir)
+    );
+    let out = run_ssh_capture(ssh_command_path, profile, &script)?;
+    let mut items = Vec::new();
+    for line in out.lines() {
+        let line = line.trim_end_matches('\r');
+        let Some((ts_str, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let ts = ts_str.trim().parse::<i64>().unwrap_or(0);
+        items.push((name.to_string(), ts));
+    }
+    Ok(items)
+}
+
 pub fn write_file(ssh_command_path: &str, profile: &SshProfile, rel_path: &str, content: &str) -> Result<(), String> {
     validate_rel_path(rel_path)?;
     let full = full_path(profile, rel_path);

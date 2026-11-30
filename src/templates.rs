@@ -100,6 +100,169 @@ pub fn expand_with_tasks(content: &str, now: NaiveDateTime, due_tasks: &[DueTask
     dashboard::expand_task_queries(&expanded_dates, due_tasks, now.date())
 }
 
+/// How files listed by a `folder_index` placeholder should be sorted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderIndexSort {
+    /// Alphabetical by filename (case-insensitive, with exact filename tie-breaker).
+    NameAsc,
+    /// By file creation date (oldest first, filename tie-breaker).
+    CreateDateAsc,
+    /// By file creation date (newest first, filename tie-breaker).
+    CreateDateDesc,
+}
+
+/// One file entry inside a target folder for `folder_index` expansion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderIndexEntry {
+    /// File basename (e.g. `"note.md"`).
+    pub file_name: String,
+    /// WikiLink target string (without `[[` / `]]`), e.g. `"note"` or `"sub/note"`.
+    pub wiki_target: String,
+    /// File creation timestamp in Unix epoch nanoseconds (falls back to mtime when birth time is unavailable).
+    pub created_nanos: i128,
+}
+
+/// Validates a relative `folderpath` argument in `[[folder_index:folderpath]]`.
+///
+/// Rejects path traversal (`..`), absolute paths (`/`, `\`), and Windows drive/UNC prefixes (`C:...`).
+/// Returns the normalized `/`-joined relative folder path (`""` if empty or `"."`).
+pub fn validate_folder_index_rel_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty folder path".to_string());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(format!("Absolute folder path is not allowed: {trimmed}"));
+    }
+    let norm = trimmed.replace('\\', "/");
+    let first = norm.split('/').next().unwrap_or("");
+    if first.contains(':') {
+        return Err(format!("Drive-prefixed folder path is not allowed: {trimmed}"));
+    }
+    let mut clean_segments = Vec::new();
+    for seg in norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                return Err(format!("Parent folder traversal ('..') is not allowed: {trimmed}"));
+            }
+            s => clean_segments.push(s),
+        }
+    }
+    Ok(clean_segments.join("/"))
+}
+
+/// Formats a relative path or filename into a WikiLink target (strips `.md` case-insensitively,
+/// keeps other extensions intact).
+pub fn format_wiki_target_for_file(rel_prefix: Option<&str>, file_name: &str) -> String {
+    let target_name = if file_name.len() > 3 && file_name[file_name.len() - 3..].eq_ignore_ascii_case(".md") {
+        &file_name[..file_name.len() - 3]
+    } else {
+        file_name
+    };
+    match rel_prefix.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) {
+        Some(prefix) => format!("{prefix}/{target_name}"),
+        None => target_name.to_string(),
+    }
+}
+
+/// Sorts `entries` according to `sort` and renders them as a Markdown bullet list of WikiLinks
+/// (`- [[target]]`).
+pub fn render_folder_index_entries(mut entries: Vec<FolderIndexEntry>, sort: FolderIndexSort) -> String {
+    match sort {
+        FolderIndexSort::NameAsc => {
+            entries.sort_by(|a, b| {
+                a.file_name
+                    .to_lowercase()
+                    .cmp(&b.file_name.to_lowercase())
+                    .then_with(|| a.file_name.cmp(&b.file_name))
+            });
+        }
+        FolderIndexSort::CreateDateAsc => {
+            entries.sort_by(|a, b| {
+                a.created_nanos
+                    .cmp(&b.created_nanos)
+                    .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()))
+                    .then_with(|| a.file_name.cmp(&b.file_name))
+            });
+        }
+        FolderIndexSort::CreateDateDesc => {
+            entries.sort_by(|a, b| {
+                b.created_nanos
+                    .cmp(&a.created_nanos)
+                    .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()))
+                    .then_with(|| a.file_name.cmp(&b.file_name))
+            });
+        }
+    }
+    entries
+        .into_iter()
+        .map(|e| format!("- [[{}]]", e.wiki_target))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Expands `folder_index` placeholders in `content` using `list_folder(folder_arg)`:
+/// 1. `[[folder_index]]` / `{{folder_index}}` -> current folder, sorted by filename (asc).
+/// 2. `[[folder_index_date_sort]]` / `[[folder_index_date_sort:folderpath]]` (and `{{...}}`)
+///    -> sorted by file creation date (asc).
+/// 3. `[[folder_index_date_sort_desc]]` / `[[folder_index_date_sort_desc:folderpath]]` (and `{{...}}`)
+///    -> sorted by file creation date (desc).
+/// 4. `[[folder_index:folderpath]]` (and `{{...}}`)
+///    -> specified subfolder, sorted by file creation date (desc).
+///
+/// Any `folderpath` containing `..` or absolute/drive paths is rejected by [`validate_folder_index_rel_path`]
+/// and left unexpanded.
+pub fn expand_folder_indexes<F>(content: &str, mut list_folder: F) -> String
+where
+    F: FnMut(Option<&str>) -> Option<Vec<FolderIndexEntry>>,
+{
+    let re = Regex::new(
+        r"(?:-[ \t]*)?(?:\[\[[ \t]*(folder_index(?:_date_sort(?:_desc)?)?)(?::([^\[\]\n]+))?[ \t]*\]\]|\{\{[ \t]*(folder_index(?:_date_sort(?:_desc)?)?)(?::([^\}\n]+))?[ \t]*\}\})",
+    )
+    .unwrap();
+
+    re.replace_all(content, |caps: &regex::Captures| {
+        let full_match = caps.get(0).unwrap();
+        let needs_leading_newline =
+            full_match.start() > 0 && content.as_bytes()[full_match.start() - 1] != b'\n';
+
+        let cmd = caps
+            .get(1)
+            .or_else(|| caps.get(3))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let raw_folder = caps.get(2).or_else(|| caps.get(4)).map(|m| m.as_str().trim());
+
+        let clean_folder = match raw_folder {
+            Some(raw) => match validate_folder_index_rel_path(raw) {
+                Ok(clean) => Some(clean),
+                Err(_) => return caps[0].to_string(),
+            },
+            None => None,
+        };
+
+        let sort = match (cmd, clean_folder.is_some()) {
+            ("folder_index", false) => FolderIndexSort::NameAsc,
+            ("folder_index", true) => FolderIndexSort::CreateDateDesc,
+            ("folder_index_date_sort", _) => FolderIndexSort::CreateDateAsc,
+            ("folder_index_date_sort_desc", _) => FolderIndexSort::CreateDateDesc,
+            _ => return caps[0].to_string(),
+        };
+
+        let Some(entries) = list_folder(clean_folder.as_deref()) else {
+            return caps[0].to_string();
+        };
+        let rendered = render_folder_index_entries(entries, sort);
+        if needs_leading_newline && !rendered.is_empty() {
+            format!("\n{rendered}")
+        } else {
+            rendered
+        }
+    })
+    .into_owned()
+}
+
 pub fn expand(content: &str, now: NaiveDateTime) -> String {
     let today = now.date();
     let mut out = content.replace("{{today}}", &format_date(today));
@@ -233,5 +396,115 @@ mod tests {
         let expanded_all = expand_with_tasks(template_all, n, &due_tasks);
         assert!(expanded_all.contains("past task"));
         assert!(expanded_all.contains("future task"));
+    }
+
+    #[test]
+    fn validate_folder_index_rel_path_rejects_traversal_and_absolute_paths() {
+        for bad in ["", "   ", "../secret", "a/../b", "a\\..\\b", "..", "/etc", "\\Windows", "C:/notes", "C:\\notes"] {
+            assert!(
+                validate_folder_index_rel_path(bad).is_err(),
+                "should reject folderpath {bad:?}"
+            );
+        }
+        assert_eq!(validate_folder_index_rel_path("sub").unwrap(), "sub");
+        assert_eq!(validate_folder_index_rel_path("./sub/nested/").unwrap(), "sub/nested");
+        assert_eq!(validate_folder_index_rel_path("sub\\nested").unwrap(), "sub/nested");
+    }
+
+    #[test]
+    fn expand_folder_indexes_supports_all_four_variants_and_blocks_traversal() {
+        let sample_entries = |prefix: Option<&str>| -> Vec<FolderIndexEntry> {
+            vec![
+                FolderIndexEntry {
+                    file_name: "beta.md".to_string(),
+                    wiki_target: format_wiki_target_for_file(prefix, "beta.md"),
+                    created_nanos: 200,
+                },
+                FolderIndexEntry {
+                    file_name: "alpha.md".to_string(),
+                    wiki_target: format_wiki_target_for_file(prefix, "alpha.md"),
+                    created_nanos: 300,
+                },
+                FolderIndexEntry {
+                    file_name: "gamma.md".to_string(),
+                    wiki_target: format_wiki_target_for_file(prefix, "gamma.md"),
+                    created_nanos: 100,
+                },
+            ]
+        };
+
+        // 1. [[folder_index]] -> sorted by filename (asc): alpha, beta, gamma
+        let out1 = expand_folder_indexes("[[folder_index]]", |arg| {
+            assert_eq!(arg, None);
+            Some(sample_entries(None))
+        });
+        assert_eq!(out1, "- [[alpha]]\n- [[beta]]\n- [[gamma]]");
+
+        // 2. [[folder_index_date_sort]] -> sorted by create date (asc): gamma(100), beta(200), alpha(300)
+        let out2 = expand_folder_indexes("[[folder_index_date_sort]]", |arg| {
+            assert_eq!(arg, None);
+            Some(sample_entries(None))
+        });
+        assert_eq!(out2, "- [[gamma]]\n- [[beta]]\n- [[alpha]]");
+
+        // 2b. [[folder_index_date_sort:logs/2026]] -> folderpath + create date (asc)
+        let out2_path = expand_folder_indexes("[[folder_index_date_sort:logs/2026]]", |arg| {
+            assert_eq!(arg, Some("logs/2026"));
+            Some(sample_entries(arg))
+        });
+        assert_eq!(
+            out2_path,
+            "- [[logs/2026/gamma]]\n- [[logs/2026/beta]]\n- [[logs/2026/alpha]]"
+        );
+
+        // 3. [[folder_index_date_sort_desc]] -> sorted by create date (desc): alpha(300), beta(200), gamma(100)
+        let out3 = expand_folder_indexes("[[folder_index_date_sort_desc]]", |arg| {
+            assert_eq!(arg, None);
+            Some(sample_entries(None))
+        });
+        assert_eq!(out3, "- [[alpha]]\n- [[beta]]\n- [[gamma]]");
+
+        // 3b. [[folder_index_date_sort_desc:logs]] -> folderpath + create date (desc)
+        let out3_path = expand_folder_indexes("[[folder_index_date_sort_desc:logs]]", |arg| {
+            assert_eq!(arg, Some("logs"));
+            Some(sample_entries(arg))
+        });
+        assert_eq!(out3_path, "- [[logs/alpha]]\n- [[logs/beta]]\n- [[logs/gamma]]");
+
+        // 4. [[folder_index:sub]] -> folderpath specified -> sorted by create date (desc)
+        let out4 = expand_folder_indexes("[[folder_index:sub]]", |arg| {
+            assert_eq!(arg, Some("sub"));
+            Some(sample_entries(arg))
+        });
+        assert_eq!(out4, "- [[sub/alpha]]\n- [[sub/beta]]\n- [[sub/gamma]]");
+
+        // 5. Path traversal (`../other`) must be rejected and left unexpanded without calling `list_folder`
+        let mut called = false;
+        let out_bad = expand_folder_indexes("[[folder_index:../other]]\n[[folder_index_date_sort:../up]]", |_| {
+            called = true;
+            None
+        });
+        assert!(!called, "list_folder must not be invoked on path traversal");
+        assert_eq!(
+            out_bad,
+            "[[folder_index:../other]]\n[[folder_index_date_sort:../up]]"
+        );
+
+        // 6. Preceding line ending with '-' or horizontal rule '---' + newline must NOT have its '\n' swallowed!
+        let with_preceding_dash = "---\n[[folder_index]]\n";
+        let out_dash = expand_folder_indexes(with_preceding_dash, |_| Some(sample_entries(None)));
+        assert_eq!(
+            out_dash,
+            "---\n- [[alpha]]\n- [[beta]]\n- [[gamma]]\n",
+            "newline after '---' or '-' on previous line must never be eaten"
+        );
+
+        // 7. Inline placement (not at start of line) gets a leading newline before the first bullet item
+        let inline_heading = "## Index [[folder_index]]";
+        let out_inline = expand_folder_indexes(inline_heading, |_| Some(sample_entries(None)));
+        assert_eq!(
+            out_inline,
+            "## Index \n- [[alpha]]\n- [[beta]]\n- [[gamma]]"
+        );
     }
 }
