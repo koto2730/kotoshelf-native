@@ -87,10 +87,15 @@ fn resolve_initial_target() -> Option<InitialTarget> {
 /// It keeps egui's own device request untouched and then lowers, per limit,
 /// only the values the adapter can't provide (`or_worse_values_from`), so a
 /// GPU that supports 16 still gets 16 and nothing else changes.
+///
+/// An editor needs little GPU power, so the integrated GPU is preferred over
+/// a discrete one (egui's default). `WGPU_POWER_PREF` still overrides it.
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    use eframe::wgpu::PowerPreference;
 
     let mut setup = WgpuSetupCreateNew::without_display_handle();
+    setup.power_preference = PowerPreference::from_env().unwrap_or(PowerPreference::LowPower);
     let default_descriptor = setup.device_descriptor.clone();
     setup.device_descriptor = std::sync::Arc::new(move |adapter| {
         let mut descriptor = default_descriptor(adapter);
