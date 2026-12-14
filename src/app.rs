@@ -4200,9 +4200,12 @@ impl eframe::App for KotoshelfApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         #[cfg(target_os = "linux")]
         {
-            let super_down_before = self.super_left_down || self.super_right_down;
-            self.fcitx5_bridge
-                .process_raw_input(ctx, raw_input, super_down_before);
+            self.fcitx5_bridge.process_raw_input(
+                ctx,
+                raw_input,
+                self.super_left_down,
+                self.super_right_down,
+            );
         }
         #[cfg(not(target_os = "linux"))]
         let _ = ctx;

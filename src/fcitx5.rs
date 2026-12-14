@@ -64,6 +64,89 @@ pub fn fcitx_modifier_state(modifiers: egui::Modifiers, super_down: bool) -> u32
     state
 }
 
+/// Computes the X11/Wayland/Fcitx5 `state` bitmask *before* `key` is pressed or released.
+///
+/// In X11 / Wayland / Fcitx5 `ProcessKeyEvent(keyval, keycode, state, is_release, time)`:
+/// - On a modifier key **press** (`pressed == true`), its own modifier bit is NOT set yet
+///   (unless the opposite side's key of the same modifier is already held).
+/// - On a modifier key **release** (`pressed == false`), its own modifier bit IS set
+///   (reflecting the state immediately before release).
+///
+/// `egui-winit` can deliver `ModifiersChanged` either before or after `KeyboardInput`, so
+/// normalizing the key's own modifier bit here prevents both missing `Super` bits on release
+/// and premature modifier bits on press.
+pub fn fcitx_modifier_state_for_key(
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    pressed: bool,
+    modifiers: egui::Modifiers,
+    super_down_before: bool,
+) -> u32 {
+    let mut state = fcitx_modifier_state(modifiers, super_down_before);
+    let effective = physical_key.unwrap_or(key);
+    let own_bit = match effective {
+        egui::Key::ShiftLeft | egui::Key::ShiftRight => Some(FCITX_STATE_SHIFT),
+        egui::Key::ControlLeft | egui::Key::ControlRight => Some(FCITX_STATE_CTRL),
+        egui::Key::AltLeft | egui::Key::AltRight => Some(FCITX_STATE_ALT),
+        egui::Key::SuperLeft | egui::Key::SuperRight => Some(FCITX_STATE_SUPER),
+        _ => match key {
+            egui::Key::ShiftLeft | egui::Key::ShiftRight => Some(FCITX_STATE_SHIFT),
+            egui::Key::ControlLeft | egui::Key::ControlRight => Some(FCITX_STATE_CTRL),
+            egui::Key::AltLeft | egui::Key::AltRight => Some(FCITX_STATE_ALT),
+            egui::Key::SuperLeft | egui::Key::SuperRight => Some(FCITX_STATE_SUPER),
+            _ => None,
+        },
+    };
+    if let Some(bit) = own_bit {
+        if pressed {
+            state &= !bit;
+        } else {
+            state |= bit;
+        }
+    }
+    state
+}
+
+/// Returns `true` when `key` / `physical_key` is a left or right Super (Meta / Win) key.
+pub fn is_super_key_event(key: egui::Key, physical_key: Option<egui::Key>) -> bool {
+    key == egui::Key::SuperLeft
+        || physical_key == Some(egui::Key::SuperLeft)
+        || key == egui::Key::SuperRight
+        || physical_key == Some(egui::Key::SuperRight)
+}
+
+/// Returns `true` when a key event should be forwarded to Fcitx5 even if no `egui::TextEdit`
+/// currently holds focus (e.g. IM switching triggers such as `Super + <key>`, `Ctrl + Space`,
+/// `Shift + Space`, `Alt + <key>`).
+pub fn should_forward_key_to_fcitx(
+    window_focused: bool,
+    wants_kb: bool,
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    modifiers: egui::Modifiers,
+    super_down: bool,
+) -> bool {
+    if !window_focused {
+        return false;
+    }
+    if wants_kb || super_down || is_super_key_event(key, physical_key) {
+        return true;
+    }
+    // Allow modifier keys and modifier-combo triggers (e.g. Ctrl+Space, Shift+Space, Alt+`)
+    // to toggle Fcitx5 even when focus is momentarily outside a TextEdit (e.g. right after
+    // opening a note or clicking a tab/tree item).
+    let is_modifier_key = matches!(
+        physical_key.unwrap_or(key),
+        egui::Key::ShiftLeft
+            | egui::Key::ShiftRight
+            | egui::Key::ControlLeft
+            | egui::Key::ControlRight
+            | egui::Key::AltLeft
+            | egui::Key::AltRight
+    );
+    is_modifier_key || modifiers.ctrl || modifiers.alt || modifiers.command || (modifiers.shift && key == egui::Key::Space)
+}
+
 /// Converts an `egui::Key` (plus `shift` state and optional text payload from the same frame)
 /// into an X11 `(keysym, evdev_x11_keycode)` pair suitable for `org.fcitx.Fcitx.InputContext1.ProcessKeyEvent`.
 ///
@@ -344,6 +427,7 @@ pub fn parse_formatted_preedit(
 mod linux_dbus {
     use super::*;
     use std::sync::mpsc::{self, Receiver};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use zbus::blocking::{Connection, MessageIterator};
     use zbus::MatchRule;
@@ -359,6 +443,15 @@ mod linux_dbus {
         ("org.fcitx.Fcitx5", "/inputmethod"),
     ];
 
+    fn debug_ime_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("KOTOSHELF_DEBUG_IME")
+                .map(|v| !v.is_empty() && v != "0")
+                .unwrap_or(false)
+        })
+    }
+
     struct ActiveContext {
         conn: Connection,
         service: &'static str,
@@ -373,7 +466,7 @@ mod linux_dbus {
     pub struct Fcitx5Bridge {
         active: Option<ActiveContext>,
         last_connect_attempt: Option<Instant>,
-        egui_ctx: Option<egui::Context>,
+        egui_ctx: Arc<Mutex<Option<egui::Context>>>,
     }
 
     impl Default for Fcitx5Bridge {
@@ -387,7 +480,7 @@ mod linux_dbus {
             let mut bridge = Self {
                 active: None,
                 last_connect_attempt: None,
-                egui_ctx: None,
+                egui_ctx: Arc::new(Mutex::new(None)),
             };
             bridge.try_connect();
             bridge
@@ -412,12 +505,62 @@ mod linux_dbus {
             self.active.is_some()
         }
 
+        fn set_focus(&mut self, desired_focus: bool) -> bool {
+            let mut disconnect = false;
+            let result = {
+                let Some(active) = &mut self.active else {
+                    return false;
+                };
+                if desired_focus == active.focused {
+                    return true;
+                }
+                let method = if desired_focus { "FocusIn" } else { "FocusOut" };
+                if debug_ime_enabled() {
+                    eprintln!("[kotoshelf-ime] {method} -> {} {}", active.service, active.ic_path);
+                }
+                match active.conn.call_method(
+                    Some(active.service),
+                    active.ic_path.as_str(),
+                    Some(FCITX_IC_IFACE),
+                    method,
+                    &(),
+                ) {
+                    Ok(_) => {
+                        active.focused = desired_focus;
+                        true
+                    }
+                    Err(err) => {
+                        if debug_ime_enabled() {
+                            eprintln!("[kotoshelf-ime] {method} failed: {err}");
+                        }
+                        disconnect = true;
+                        false
+                    }
+                }
+            };
+            if disconnect {
+                self.active = None;
+            }
+            result
+        }
+
         fn try_connect(&mut self) {
             self.last_connect_attempt = Some(Instant::now());
-            let Ok(conn) = Connection::session() else {
-                return;
+            let conn = match Connection::session() {
+                Ok(c) => c,
+                Err(err) => {
+                    if debug_ime_enabled() {
+                        eprintln!("[kotoshelf-ime] Connection::session failed: {err}");
+                    }
+                    return;
+                }
             };
-            let args: Vec<(&str, &str)> = vec![("program", "kotoshelf"), ("display", "wayland")];
+            let display_kind = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                "wayland"
+            } else {
+                "x11"
+            };
+            let args: Vec<(&str, &str)> = vec![("program", "kotoshelf"), ("display", display_kind)];
 
             for &(service, im_path) in FCITX_ENDPOINTS {
                 let reply = conn.call_method(
@@ -427,8 +570,14 @@ mod linux_dbus {
                     "CreateInputContext",
                     &(args.as_slice(),),
                 );
-                let Ok(msg) = reply else {
-                    continue;
+                let msg = match reply {
+                    Ok(m) => m,
+                    Err(err) => {
+                        if debug_ime_enabled() {
+                            eprintln!("[kotoshelf-ime] CreateInputContext failed on {service} {im_path}: {err}");
+                        }
+                        continue;
+                    }
                 };
                 let ic_path_str = if let Ok((path, _uuid)) = msg.body().deserialize::<(OwnedObjectPath, Vec<u8>)>() {
                     path.to_string()
@@ -437,6 +586,10 @@ mod linux_dbus {
                 } else {
                     continue;
                 };
+
+                if debug_ime_enabled() {
+                    eprintln!("[kotoshelf-ime] Connected to {service} {ic_path_str} (display={display_kind})");
+                }
 
                 // Enable Preedit + FormattedPreedit so Fcitx5 sends UpdateFormattedPreedit signals
                 let _ = conn.call_method(
@@ -461,23 +614,31 @@ mod linux_dbus {
                 };
 
                 let (tx, rx) = mpsc::channel();
-                let egui_ctx = self.egui_ctx.clone();
+                let egui_ctx = Arc::clone(&self.egui_ctx);
                 std::thread::spawn(move || {
+                    let request_repaint = |ctx_slot: &Arc<Mutex<Option<egui::Context>>>| {
+                        if let Ok(guard) = ctx_slot.lock() {
+                            if let Some(ctx) = guard.as_ref() {
+                                ctx.request_repaint();
+                            }
+                        }
+                    };
                     for msg_res in iter {
                         let Ok(signal_msg) = msg_res else {
                             break;
                         };
-			let signal_header = signal_msg.header();
+                        let signal_header = signal_msg.header();
                         let Some(member) = signal_header.member().map(|m| m.as_str()) else {
                             continue;
                         };
                         match member {
                             "CommitString" => {
                                 if let Ok(text) = signal_msg.body().deserialize::<String>() {
-                                    let _ = tx.send(egui::ImeEvent::Commit(text));
-                                    if let Some(ctx) = &egui_ctx {
-                                        ctx.request_repaint();
+                                    if debug_ime_enabled() {
+                                        eprintln!("[kotoshelf-ime] signal CommitString({text:?})");
                                     }
+                                    let _ = tx.send(egui::ImeEvent::Commit(text));
+                                    request_repaint(&egui_ctx);
                                 }
                             }
                             "UpdateFormattedPreedit" => {
@@ -486,13 +647,16 @@ mod linux_dbus {
                                 {
                                     let (text, active_range_chars) =
                                         parse_formatted_preedit(&segments, cursor_pos);
+                                    if debug_ime_enabled() {
+                                        eprintln!(
+                                            "[kotoshelf-ime] signal UpdateFormattedPreedit({text:?}, {active_range_chars:?})"
+                                        );
+                                    }
                                     let _ = tx.send(egui::ImeEvent::Preedit {
                                         text,
                                         active_range_chars,
                                     });
-                                    if let Some(ctx) = &egui_ctx {
-                                        ctx.request_repaint();
-                                    }
+                                    request_repaint(&egui_ctx);
                                 }
                             }
                             "UpdateClientSideUI" => {
@@ -519,9 +683,7 @@ mod linux_dbus {
                                         text,
                                         active_range_chars,
                                     });
-                                    if let Some(ctx) = &egui_ctx {
-                                        ctx.request_repaint();
-                                    }
+                                    request_repaint(&egui_ctx);
                                 }
                             }
                             _ => {}
@@ -565,58 +727,40 @@ mod linux_dbus {
 
         /// Processes raw input events at the start of an `egui` frame (`raw_input_hook`):
         /// 1. Drains any pending Fcitx5 signals (`CommitString` / `UpdateFormattedPreedit`).
-        /// 2. Updates Fcitx5 `FocusIn` / `FocusOut` state.
-        /// 3. Forwards key presses/releases (and any `Super + <key>` shortcut even if no text edit
-        ///    currently had focus) to Fcitx5 via `ProcessKeyEvent(keysym, keycode, state, is_release, 0)`.
-        /// 4. Removes any key event (and its paired `Event::Text`) that Fcitx5 handled, while
-        ///    synchronously draining any `CommitString` / `UpdateFormattedPreedit` signals that
-        ///    Fcitx5 emitted during `ProcessKeyEvent`.
+        /// 2. Updates Fcitx5 `FocusIn` / `FocusOut` state based on window focus.
+        /// 3. Forwards key presses/releases (and modifier/shortcut triggers even if no text edit
+        ///    currently has focus) to Fcitx5 via `ProcessKeyEvent(keysym, keycode, state, is_release, 0)`.
+        /// 4. Removes any non-Super key event (and its paired `Event::Text`) that Fcitx5 handled,
+        ///    while keeping Super modifier key events intact so downstream `filter_super_key_events`
+        ///    never loses track of Super press/release transitions.
         pub fn process_raw_input(
             &mut self,
             ctx: &egui::Context,
             raw_input: &mut egui::RawInput,
-            super_down_before: bool,
+            super_left_down_before: bool,
+            super_right_down_before: bool,
         ) {
-            if self.egui_ctx.is_none() {
-                self.egui_ctx = Some(ctx.clone());
+            if let Ok(mut guard) = self.egui_ctx.lock() {
+                if guard.is_none() {
+                    *guard = Some(ctx.clone());
+                }
             }
             if !self.ensure_connected() {
                 return;
             }
 
             let wants_kb = ctx.egui_wants_keyboard_input();
-            let window_focused = raw_input.focused;
+            let mut is_window_focused = raw_input.focused;
+            let mut super_left_down = is_window_focused && super_left_down_before;
+            let mut super_right_down = is_window_focused && super_right_down_before;
 
-            if let Some(active) = &mut self.active {
-                let desired_focus = window_focused && (wants_kb || super_down_before);
-                if desired_focus != active.focused {
-                    let method = if desired_focus { "FocusIn" } else { "FocusOut" };
-                    if active
-                        .conn
-                        .call_method(
-                            Some(active.service),
-                            active.ic_path.as_str(),
-                            Some(FCITX_IC_IFACE),
-                            method,
-                            &(),
-                        )
-                        .is_err()
-                    {
-                        self.active = None;
-                        return;
-                    }
-                    if let Some(active) = &mut self.active {
-                        active.focused = desired_focus;
-                    }
-                }
+            if !self.set_focus(is_window_focused) {
+                return;
             }
 
             let mut out_events = Vec::with_capacity(raw_input.events.len() + 4);
             self.drain_signals_into(&mut out_events);
 
-            // Track whether Super is held at each point in the event stream so `Super + <key>`
-            // always passes `FCITX_STATE_SUPER` to Fcitx5 even within a single batch of events.
-            let mut super_down = super_down_before;
             let old_events = std::mem::take(&mut raw_input.events);
             let mut idx = 0;
 
@@ -624,19 +768,16 @@ mod linux_dbus {
                 let event = &old_events[idx];
                 match event {
                     egui::Event::WindowFocused(false) => {
-                        super_down = false;
-                        if let Some(active) = &mut self.active {
-                            if active.focused {
-                                let _ = active.conn.call_method(
-                                    Some(active.service),
-                                    active.ic_path.as_str(),
-                                    Some(FCITX_IC_IFACE),
-                                    "FocusOut",
-                                    &(),
-                                );
-                                active.focused = false;
-                            }
-                        }
+                        is_window_focused = false;
+                        super_left_down = false;
+                        super_right_down = false;
+                        self.set_focus(false);
+                        out_events.push(event.clone());
+                        idx += 1;
+                    }
+                    egui::Event::WindowFocused(true) => {
+                        is_window_focused = true;
+                        self.set_focus(true);
                         out_events.push(event.clone());
                         idx += 1;
                     }
@@ -647,10 +788,12 @@ mod linux_dbus {
                         modifiers,
                         ..
                     } => {
-                        let is_super_key = *key == egui::Key::SuperLeft
-                            || *physical_key == Some(egui::Key::SuperLeft)
-                            || *key == egui::Key::SuperRight
+                        let is_super_left = *key == egui::Key::SuperLeft
+                            || *physical_key == Some(egui::Key::SuperLeft);
+                        let is_super_right = *key == egui::Key::SuperRight
                             || *physical_key == Some(egui::Key::SuperRight);
+                        let is_super_key = is_super_left || is_super_right;
+                        let super_down = super_left_down || super_right_down;
 
                         // Peek ahead to see if `egui-winit` emitted a paired `Event::Text` right
                         // after this `Event::Key { pressed: true, .. }`.
@@ -663,26 +806,24 @@ mod linux_dbus {
                             None
                         };
 
-                        let should_forward = window_focused && (wants_kb || super_down || is_super_key);
+                        let should_forward = should_forward_key_to_fcitx(
+                            is_window_focused,
+                            wants_kb,
+                            *key,
+                            *physical_key,
+                            *modifiers,
+                            super_down,
+                        );
                         let mut handled_by_fcitx = false;
 
-                        if should_forward {
-                            // Make sure Fcitx5 IC is focused before sending a Super shortcut
-                            if let Some(active) = &mut self.active {
-                                if !active.focused {
-                                    let _ = active.conn.call_method(
-                                        Some(active.service),
-                                        active.ic_path.as_str(),
-                                        Some(FCITX_IC_IFACE),
-                                        "FocusIn",
-                                        &(),
-                                    );
-                                    active.focused = true;
-                                }
-                            }
-
-                            let state_before_toggle =
-                                fcitx_modifier_state(*modifiers, super_down && !is_super_key);
+                        if should_forward && self.set_focus(true) {
+                            let state_before_toggle = fcitx_modifier_state_for_key(
+                                *key,
+                                *physical_key,
+                                *pressed,
+                                *modifiers,
+                                super_down,
+                            );
                             let (keysym, keycode) = egui_key_to_x11_keysym_and_keycode(
                                 *key,
                                 *physical_key,
@@ -691,6 +832,7 @@ mod linux_dbus {
                             );
 
                             if keysym != 0 {
+                                let mut disconnect = false;
                                 if let Some(active) = &mut self.active {
                                     match active.conn.call_method(
                                         Some(active.service),
@@ -702,11 +844,23 @@ mod linux_dbus {
                                         Ok(reply) => {
                                             handled_by_fcitx =
                                                 reply.body().deserialize::<bool>().unwrap_or(false);
+                                            if debug_ime_enabled() {
+                                                eprintln!(
+                                                    "[kotoshelf-ime] ProcessKeyEvent(key={key:?}, phys={physical_key:?}, keysym=0x{keysym:x}, keycode={keycode}, state=0x{state_before_toggle:x}, release={}) -> {handled_by_fcitx}",
+                                                    !*pressed
+                                                );
+                                            }
                                         }
-                                        Err(_) => {
-                                            self.active = None;
+                                        Err(err) => {
+                                            if debug_ime_enabled() {
+                                                eprintln!("[kotoshelf-ime] ProcessKeyEvent failed: {err}");
+                                            }
+                                            disconnect = true;
                                         }
                                     }
+                                }
+                                if disconnect {
+                                    self.active = None;
                                 }
                                 // Drain any CommitString / UpdateFormattedPreedit signals emitted
                                 // by Fcitx5 as a result of this key event right away.
@@ -714,15 +868,20 @@ mod linux_dbus {
                             }
                         }
 
-                        if is_super_key {
-                            super_down = *pressed;
+                        if is_super_left {
+                            super_left_down = *pressed;
+                        }
+                        if is_super_right {
+                            super_right_down = *pressed;
                         }
 
-                        if handled_by_fcitx {
+                        if handled_by_fcitx && !is_super_key {
                             // Fcitx5 consumed the key (e.g. toggled input method on `Super + key`,
                             // updated preedit, or committed converted text). Drop the raw Key event
                             // and its paired `Event::Text` so `egui::TextEdit` doesn't double-insert
                             // raw romaji or shortcut characters.
+                            // Never drop Super key events themselves so `filter_super_key_events`
+                            // always sees both press and release transitions.
                             if next_text.is_some() {
                                 idx += 2;
                             } else {
@@ -751,26 +910,16 @@ mod linux_dbus {
             ctx: &egui::Context,
             caret_rect_points: Option<egui::Rect>,
         ) {
-            let Some(active) = &mut self.active else {
+            if self.active.is_none() {
                 return;
-            };
-            let wants_kb = ctx.egui_wants_keyboard_input();
+            }
             let window_focused = ctx.input(|i| i.focused);
-            let desired_focus = window_focused && wants_kb;
-
-            if desired_focus != active.focused {
-                let method = if desired_focus { "FocusIn" } else { "FocusOut" };
-                let _ = active.conn.call_method(
-                    Some(active.service),
-                    active.ic_path.as_str(),
-                    Some(FCITX_IC_IFACE),
-                    method,
-                    &(),
-                );
-                active.focused = desired_focus;
+            if !self.set_focus(window_focused) {
+                return;
             }
 
-            if let Some(rect) = caret_rect_points {
+            let mut disconnect = false;
+            if let (Some(active), Some(rect)) = (&mut self.active, caret_rect_points) {
                 let ppp = ctx.pixels_per_point();
                 let x = (rect.min.x * ppp).round() as i32;
                 let y = (rect.min.y * ppp).round() as i32;
@@ -778,15 +927,24 @@ mod linux_dbus {
                 let h = ((rect.height() * ppp).round() as i32).max(1);
                 let tuple = (x, y, w, h);
                 if active.last_cursor_rect != Some(tuple) {
-                    let _ = active.conn.call_method(
+                    if let Err(err) = active.conn.call_method(
                         Some(active.service),
                         active.ic_path.as_str(),
                         Some(FCITX_IC_IFACE),
                         "SetCursorRect",
                         &tuple,
-                    );
-                    active.last_cursor_rect = Some(tuple);
+                    ) {
+                        if debug_ime_enabled() {
+                            eprintln!("[kotoshelf-ime] SetCursorRect failed: {err}");
+                        }
+                        disconnect = true;
+                    } else {
+                        active.last_cursor_rect = Some(tuple);
+                    }
                 }
+            }
+            if disconnect {
+                self.active = None;
             }
         }
     }
@@ -868,5 +1026,158 @@ mod tests {
         let (empty_text, empty_range) = parse_formatted_preedit(&[], 0);
         assert!(empty_text.is_empty());
         assert_eq!(empty_range, None);
+    }
+
+    #[test]
+    fn fcitx_modifier_state_for_key_normalizes_press_and_release_bits() {
+        // SuperLeft press: own Super bit must be cleared even if super_down_before was true.
+        assert_eq!(
+            fcitx_modifier_state_for_key(
+                egui::Key::SuperLeft,
+                Some(egui::Key::SuperLeft),
+                true,
+                egui::Modifiers::NONE,
+                true,
+            ),
+            0
+        );
+        // SuperLeft release: own Super bit must be set (pre-release state).
+        assert_eq!(
+            fcitx_modifier_state_for_key(
+                egui::Key::SuperLeft,
+                Some(egui::Key::SuperLeft),
+                false,
+                egui::Modifiers::NONE,
+                false,
+            ),
+            FCITX_STATE_SUPER
+        );
+        // ControlLeft press when egui already set Modifiers::CTRL before the key event:
+        // own Ctrl bit must be cleared so Fcitx5 sees pre-press state.
+        assert_eq!(
+            fcitx_modifier_state_for_key(
+                egui::Key::ControlLeft,
+                Some(egui::Key::ControlLeft),
+                true,
+                egui::Modifiers::CTRL,
+                false,
+            ),
+            0
+        );
+        // ControlLeft release when egui already cleared Modifiers::CTRL:
+        // own Ctrl bit must be set so Fcitx5 sees pre-release state.
+        assert_eq!(
+            fcitx_modifier_state_for_key(
+                egui::Key::ControlLeft,
+                Some(egui::Key::ControlLeft),
+                false,
+                egui::Modifiers::NONE,
+                false,
+            ),
+            FCITX_STATE_CTRL
+        );
+        // Super + Space press: preserves FCITX_STATE_SUPER.
+        assert_eq!(
+            fcitx_modifier_state_for_key(
+                egui::Key::Space,
+                Some(egui::Key::Space),
+                true,
+                egui::Modifiers::NONE,
+                true,
+            ),
+            FCITX_STATE_SUPER
+        );
+    }
+
+    #[test]
+    fn is_super_key_event_detects_logical_and_physical_super_keys() {
+        assert!(is_super_key_event(egui::Key::SuperLeft, None));
+        assert!(is_super_key_event(egui::Key::SuperRight, None));
+        assert!(is_super_key_event(egui::Key::Space, Some(egui::Key::SuperLeft)));
+        assert!(!is_super_key_event(egui::Key::Space, Some(egui::Key::Space)));
+    }
+
+    #[test]
+    fn should_forward_key_to_fcitx_forwards_triggers_without_text_focus_and_blocks_unfocused() {
+        // Window unfocused: never forward anything.
+        assert!(!should_forward_key_to_fcitx(
+            false,
+            true,
+            egui::Key::Space,
+            Some(egui::Key::Space),
+            egui::Modifiers::CTRL,
+            true,
+        ));
+
+        // Window focused, no TextEdit focused (`wants_kb = false`):
+        // Plain unmodified keys stay with the app (not forwarded to Fcitx5).
+        assert!(!should_forward_key_to_fcitx(
+            true,
+            false,
+            egui::Key::A,
+            Some(egui::Key::A),
+            egui::Modifiers::NONE,
+            false,
+        ));
+        assert!(!should_forward_key_to_fcitx(
+            true,
+            false,
+            egui::Key::F2,
+            Some(egui::Key::F2),
+            egui::Modifiers::NONE,
+            false,
+        ));
+
+        // IM trigger shortcuts ARE forwarded even when `wants_kb = false`:
+        assert!(should_forward_key_to_fcitx(
+            true,
+            false,
+            egui::Key::SuperLeft,
+            Some(egui::Key::SuperLeft),
+            egui::Modifiers::NONE,
+            false,
+        ));
+        assert!(should_forward_key_to_fcitx(
+            true,
+            false,
+            egui::Key::Space,
+            Some(egui::Key::Space),
+            egui::Modifiers::NONE,
+            true,
+        ));
+        assert!(should_forward_key_to_fcitx(
+            true,
+            false,
+            egui::Key::Space,
+            Some(egui::Key::Space),
+            egui::Modifiers::CTRL,
+            false,
+        ));
+        assert!(should_forward_key_to_fcitx(
+            true,
+            false,
+            egui::Key::Space,
+            Some(egui::Key::Space),
+            egui::Modifiers::SHIFT,
+            false,
+        ));
+        assert!(should_forward_key_to_fcitx(
+            true,
+            false,
+            egui::Key::Backtick,
+            Some(egui::Key::Backtick),
+            egui::Modifiers::ALT,
+            false,
+        ));
+
+        // Window focused + TextEdit focused (`wants_kb = true`): normal keys are forwarded.
+        assert!(should_forward_key_to_fcitx(
+            true,
+            true,
+            egui::Key::A,
+            Some(egui::Key::A),
+            egui::Modifiers::NONE,
+            false,
+        ));
     }
 }
