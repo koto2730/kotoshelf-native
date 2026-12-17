@@ -65,7 +65,6 @@ pub const APP_WORKSPACE_GITIGNORE_ENTRY: &str = ".kotoshelf/";
 pub const APP_WORKSPACE_MANAGED_PATHS: &[(&str, &str)] = &[
     (".kotoshelf/", "Workspace metadata folder"),
     (".kotoshelf/settings.json", "Editor & view settings"),
-    (".kotoshelf/history/", "File revision snapshots"),
     (".kotoshelf/search.json", "Search exclude patterns"),
 ];
 
@@ -144,14 +143,13 @@ pub fn ensure_kotoshelf_in_gitignore(root: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Creates `<root>/.kotoshelf` and `<root>/.kotoshelf/history`, and optionally adds `.kotoshelf/`
+/// Creates `<root>/.kotoshelf` and optionally adds `.kotoshelf/`
 /// to `<root>/.gitignore` when `add_to_gitignore` is `true`.
 /// Returns `Ok(true)` if `.gitignore` was updated.
 pub fn initialize_kotoshelf_dir(root: &Path, add_to_gitignore: bool) -> Result<bool, String> {
     let koto_dir = root.join(APP_WORKSPACE_DIR);
-    let history_dir = koto_dir.join("history");
-    std::fs::create_dir_all(&history_dir)
-        .map_err(|e| format!("Failed to create {}: {e}", history_dir.display()))?;
+    std::fs::create_dir_all(&koto_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", koto_dir.display()))?;
     if add_to_gitignore {
         ensure_kotoshelf_in_gitignore(root)
     } else {
@@ -178,74 +176,6 @@ pub fn needs_kotoshelf_gitignore_prompt(root: &Path) -> bool {
     !load_workspace_settings(root)
         .map(|s| s.gitignore_prompted)
         .unwrap_or(false)
-}
-
-// ---------------------------------------------------------------------
-// File history (local workspace only)
-// ---------------------------------------------------------------------
-
-/// How many of a note's most recent snapshots survive pruning, and how
-/// many days an older one is allowed to stick around regardless of
-/// count - two independent caps, either one triggers deletion.
-const HISTORY_MAX_VERSIONS: usize = 20;
-const HISTORY_MAX_AGE_DAYS: u64 = 30;
-
-/// Snapshots `file_path`'s current on-disk content into
-/// `.kotoshelf/history/<relative path>/` before it's overwritten with
-/// `new_content` - the local-workspace equivalent of Obsidian's core
-/// "File Recovery" plugin: no restore UI, just timestamped copies left
-/// on disk for the user to dig through manually if needed. A no-op when
-/// the file doesn't exist yet (nothing to preserve) or `new_content`
-/// matches what's already there (no point snapshotting a no-op save).
-///
-/// SSH workspaces don't get this - it would mean a read-before-write
-/// round trip over the connection on every single save, just for a
-/// safety net the user may never need.
-pub fn snapshot_history(root: &Path, file_path: &Path, new_content: &str) {
-    let Ok(old_content) = std::fs::read_to_string(file_path) else {
-        return;
-    };
-    if old_content == new_content {
-        return;
-    }
-    let Ok(rel) = file_path.strip_prefix(root) else {
-        return;
-    };
-    let history_dir = root.join(".kotoshelf").join("history").join(rel);
-    if std::fs::create_dir_all(&history_dir).is_err() {
-        return;
-    }
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("md");
-    let snapshot_path = history_dir.join(format!("{stamp}.{ext}"));
-    let _ = std::fs::write(&snapshot_path, &old_content);
-    prune_history_dir(&history_dir);
-}
-
-/// Keeps only `HISTORY_MAX_VERSIONS` most recent snapshots in `dir`,
-/// and drops anything older than `HISTORY_MAX_AGE_DAYS` regardless of
-/// that count - deliberately no whole-vault size budget on top of this,
-/// since enforcing one would mean walking every note's history on every
-/// save just to compute it.
-fn prune_history_dir(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
-        .flatten()
-        .filter_map(|e| e.metadata().ok().and_then(|m| m.modified().ok()).map(|t| (e.path(), t)))
-        .collect();
-    files.sort_by_key(|(_, mtime)| *mtime);
-
-    let cutoff = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(60 * 60 * 24 * HISTORY_MAX_AGE_DAYS))
-        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-    let keep_from_index = files.len().saturating_sub(HISTORY_MAX_VERSIONS);
-    for (i, (path, mtime)) in files.iter().enumerate() {
-        if i < keep_from_index || *mtime < cutoff {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 /// Writes `bytes` to `dest_path`, creating its parent directory first if
@@ -823,95 +753,16 @@ mod tests {
         assert_eq!(replaced, "X bar X baz");
     }
 
-    fn history_test_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kotoshelf_history_test_{label}_{}", std::process::id()));
+    fn workspace_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kotoshelf_workspace_test_{label}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     #[test]
-    fn snapshot_history_skips_new_files_and_unchanged_content() {
-        let root = history_test_dir("noop");
-        let file = root.join("note.md");
-        let history_dir = root.join(".kotoshelf").join("history").join("note.md");
-
-        // Nothing on disk yet - no old content to preserve.
-        snapshot_history(&root, &file, "new content");
-        assert!(!history_dir.exists());
-
-        std::fs::write(&file, "v1").unwrap();
-
-        // Saving the same content back is a no-op save, not a real edit.
-        snapshot_history(&root, &file, "v1");
-        assert!(!history_dir.exists());
-
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn snapshot_history_preserves_the_old_content_before_an_overwrite() {
-        let root = history_test_dir("snapshot");
-        let file = root.join("note.md");
-        std::fs::write(&file, "v1").unwrap();
-
-        snapshot_history(&root, &file, "v2");
-
-        let history_dir = root.join(".kotoshelf").join("history").join("note.md");
-        let entries: Vec<_> = std::fs::read_dir(&history_dir).unwrap().flatten().collect();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(std::fs::read_to_string(entries[0].path()).unwrap(), "v1");
-
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn prune_history_dir_enforces_the_count_cap() {
-        let dir = history_test_dir("count_cap");
-        let now = std::time::SystemTime::now();
-        for i in 0..HISTORY_MAX_VERSIONS + 5 {
-            let path = dir.join(format!("v{i:03}.md"));
-            std::fs::write(&path, "x").unwrap();
-            let file = std::fs::File::options().write(true).open(&path).unwrap();
-            file.set_modified(now - std::time::Duration::from_secs(60 * (HISTORY_MAX_VERSIONS as u64 + 5 - i as u64))).unwrap();
-        }
-
-        prune_history_dir(&dir);
-
-        let remaining: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(remaining.len(), HISTORY_MAX_VERSIONS);
-        // The 5 oldest (v000..v004) should be gone; the newest survives.
-        assert!(!remaining.contains(&"v000.md".to_string()));
-        assert!(remaining.contains(&format!("v{:03}.md", HISTORY_MAX_VERSIONS + 4)));
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn prune_history_dir_drops_versions_older_than_the_age_cutoff_even_under_the_count_cap() {
-        let dir = history_test_dir("age_cutoff");
-        let now = std::time::SystemTime::now();
-
-        let fresh = dir.join("fresh.md");
-        std::fs::write(&fresh, "x").unwrap();
-        std::fs::File::options().write(true).open(&fresh).unwrap().set_modified(now).unwrap();
-
-        let stale = dir.join("stale.md");
-        std::fs::write(&stale, "x").unwrap();
-        let stale_mtime = now - std::time::Duration::from_secs(60 * 60 * 24 * (HISTORY_MAX_AGE_DAYS + 1));
-        std::fs::File::options().write(true).open(&stale).unwrap().set_modified(stale_mtime).unwrap();
-
-        prune_history_dir(&dir);
-
-        let remaining: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(remaining, vec!["fresh.md".to_string()]);
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn workspace_settings_round_trip_and_missing_returns_none() {
-        let dir = history_test_dir("ws_settings");
+        let dir = workspace_test_dir("ws_settings");
         assert!(load_workspace_settings(&dir).is_none());
 
         let settings = WorkspaceSettings {
@@ -962,7 +813,7 @@ mod tests {
 
     #[test]
     fn gitignore_detection_and_kotoshelf_initialization_in_git_repo() {
-        let dir = history_test_dir("gitignore_kotoshelf");
+        let dir = workspace_test_dir("gitignore_kotoshelf");
 
         // Non-git directory: does not need prompt and does not create .gitignore
         assert!(!needs_kotoshelf_gitignore_prompt(&dir));
@@ -979,7 +830,7 @@ mod tests {
         let updated = initialize_kotoshelf_dir(&dir, true).unwrap();
         assert!(updated);
         assert!(dir.join(".kotoshelf").is_dir());
-        assert!(dir.join(".kotoshelf").join("history").is_dir());
+        assert!(!dir.join(".kotoshelf").join("history").exists());
         assert!(is_kotoshelf_gitignored(&dir));
         assert!(!needs_kotoshelf_gitignore_prompt(&dir));
 

@@ -1188,6 +1188,70 @@ fn overlay_search_highlights(
     job
 }
 
+/// Overlays inline character-level diff highlights (sorted, non-overlapping byte ranges)
+/// onto an existing `LayoutJob` without clobbering active search-match backgrounds.
+pub fn overlay_diff_highlights(
+    mut job: egui::text::LayoutJob,
+    inline_byte_ranges: &[(usize, usize)],
+    is_dark: bool,
+) -> egui::text::LayoutJob {
+    if inline_byte_ranges.is_empty() {
+        return job;
+    }
+    let diff_bg = if is_dark {
+        egui::Color32::from_rgba_unmultiplied(210, 153, 34, 95)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(245, 196, 56, 115)
+    };
+    let active_search_bg = egui::Color32::from_rgb(255, 150, 0);
+    let match_search_bg = egui::Color32::from_rgba_unmultiplied(255, 235, 59, 150);
+
+    let mut new_sections = Vec::with_capacity(job.sections.len() + inline_byte_ranges.len() * 2);
+    for sec in job.sections.drain(..) {
+        let sec_start: usize = sec.byte_range.start.into();
+        let sec_end: usize = sec.byte_range.end.into();
+
+        // Preserve explicit search match highlights when Find is active.
+        if sec.format.background == active_search_bg || sec.format.background == match_search_bg {
+            new_sections.push(sec);
+            continue;
+        }
+
+        let mut cuts = vec![sec_start, sec_end];
+        for &(sb, eb) in inline_byte_ranges {
+            if sb < sec_end && eb > sec_start {
+                if sb > sec_start && sb < sec_end && job.text.is_char_boundary(sb) {
+                    cuts.push(sb);
+                }
+                if eb > sec_start && eb < sec_end && job.text.is_char_boundary(eb) {
+                    cuts.push(eb);
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+
+        for window in cuts.windows(2) {
+            let sub_start = window[0];
+            let sub_end = window[1];
+            let mut fmt = sec.format.clone();
+            let in_diff = inline_byte_ranges
+                .iter()
+                .any(|&(sb, eb)| sub_start >= sb && sub_end <= eb);
+            if in_diff {
+                fmt.background = diff_bg;
+            }
+            new_sections.push(egui::text::LayoutSection {
+                leading_space: if sub_start == sec_start { sec.leading_space } else { 0.0 },
+                byte_range: egui::text::ByteIndex(sub_start)..egui::text::ByteIndex(sub_end),
+                format: fmt,
+            });
+        }
+    }
+    job.sections = new_sections;
+    job
+}
+
 struct LineDecoration {
     is_heading: bool,
     is_quote: bool,
@@ -1572,5 +1636,27 @@ mod tests {
         assert_ne!(sec_existing.format.underline, egui::Stroke::NONE);
         assert_eq!(sec_missing.format.underline, egui::Stroke::NONE);
         assert!(sec_missing.format.italics);
+    }
+
+    #[test]
+    fn overlay_diff_highlights_marks_only_changed_bytes_and_handles_utf8() {
+        let h = Highlighter::new(true);
+        let text = "今日は晴れです";
+        let job = h.layout_job(text, "md", 14.0);
+        let start = "今日は".len();
+        let end = "今日は晴れ".len();
+        let diffed = overlay_diff_highlights(job, &[(start, end)], true);
+
+        let marked: String = diffed
+            .sections
+            .iter()
+            .filter(|s| s.format.background != egui::Color32::TRANSPARENT)
+            .map(|s| {
+                let a: usize = s.byte_range.start.into();
+                let b: usize = s.byte_range.end.into();
+                &diffed.text[a..b]
+            })
+            .collect();
+        assert_eq!(marked, "晴れ");
     }
 }

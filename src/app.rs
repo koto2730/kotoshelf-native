@@ -96,6 +96,20 @@ pub struct KotoshelfApp {
     selected_tab_ids: Vec<u64>,
     /// Tab IDs currently arranged side-by-side in the editor area (2 or more = split view).
     split_tab_ids: Vec<u64>,
+    /// Whether live diff highlighting is enabled when 2 or more tabs are displayed side-by-side.
+    split_diff_enabled: bool,
+    /// Whether vertical scrolling is synchronized across side-by-side split tabs.
+    split_scroll_sync: bool,
+    /// Last observed vertical scroll offset per split tab ID (used to detect which pane the user scrolled).
+    split_scroll_offsets: HashMap<u64, f32>,
+    /// Target vertical scroll offsets queued for the next frame on follower panes during scroll sync.
+    split_scroll_pending: HashMap<u64, f32>,
+    /// Cached per-pane diff results and pairwise line alignments keyed by `Vec<(tab_id, content_hash)>`.
+    split_diff_cache: Option<(
+        Vec<(u64, u64)>,
+        Vec<crate::diff::PaneDiff>,
+        Vec<crate::diff::LineAlignment>,
+    )>,
     status: String,
     highlighter: Highlighter,
     /// Set while a "close this unsaved tab?" confirmation is up - the
@@ -293,6 +307,15 @@ pub(crate) enum KotoshelfDirPolicy {
 pub(crate) struct GitignoreConfirmDialogState {
     pub kotoshelf_exists: bool,
     pub already_ignored: bool,
+}
+
+struct SplitPaneScrollMetrics {
+    tab_id: u64,
+    offset_y: f32,
+    max_offset_y: f32,
+    line_ys: Vec<f32>,
+    editor_bottom_y: f32,
+    applied_pending: bool,
 }
 
 #[derive(Clone)]
@@ -764,6 +787,11 @@ impl KotoshelfApp {
             active: None,
             selected_tab_ids: Vec::new(),
             split_tab_ids: Vec::new(),
+            split_diff_enabled: true,
+            split_scroll_sync: true,
+            split_scroll_offsets: HashMap::new(),
+            split_scroll_pending: HashMap::new(),
+            split_diff_cache: None,
             status: String::new(),
             highlighter: Highlighter::new(crate::theme::resolve_dark(theme_selection)),
             pending_close: None,
@@ -1215,14 +1243,7 @@ impl KotoshelfApp {
 
     fn fs_write(&mut self, path: &TabPath, content: &str) -> Result<(), String> {
         match path {
-            TabPath::Local(p) => {
-                if self.ensure_kotoshelf_dir_ready() {
-                    if let Some(root) = &self.workspace {
-                        workspace::snapshot_history(root.as_path(), p.as_path(), content);
-                    }
-                }
-                workspace::write_file(&p.to_string_lossy(), content)
-            }
+            TabPath::Local(p) => workspace::write_file(&p.to_string_lossy(), content),
             TabPath::Ssh(rel) => {
                 let profile = self.ssh_profile.as_ref().ok_or("No SSH workspace open")?;
                 ssh::write_file(&self.ssh_command_path, profile, rel, content)?;
@@ -5869,12 +5890,44 @@ impl eframe::App for KotoshelfApp {
                     });
                 });
                 ui.separator();
-                // egui::ScrollArea::vertical()
-                egui::ScrollArea::both()
+                egui::ScrollArea::vertical()
                     .id_salt("preview_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let response = CommonMarkViewer::new().show_mut(ui, &mut self.preview_cache, &mut rendered);
+                        let preview_avail_w = (ui.available_width() - 4.0).max(80.0);
+                        let mut segments = crate::preview_table::split_markdown_and_tables(&rendered);
+                        let mut preview_changed = false;
+                        let mut table_idx = 0usize;
+                        for (seg_idx, seg) in segments.iter_mut().enumerate() {
+                            match seg {
+                                crate::preview_table::PreviewSegment::Markdown(md_chunk) => {
+                                    if md_chunk.is_empty() {
+                                        continue;
+                                    }
+                                    ui.push_id(("preview_md", seg_idx), |ui| {
+                                        let resp = CommonMarkViewer::new()
+                                            .max_image_width(Some(preview_avail_w.floor() as usize))
+                                            .show_mut(ui, &mut self.preview_cache, md_chunk);
+                                        if resp.response.changed() {
+                                            preview_changed = true;
+                                        }
+                                    });
+                                }
+                                crate::preview_table::PreviewSegment::Table(table) => {
+                                    crate::preview_table::show_wrapped_table(
+                                        ui,
+                                        &mut self.preview_cache,
+                                        table,
+                                        table_idx,
+                                        preview_avail_w,
+                                    );
+                                    table_idx += 1;
+                                }
+                            }
+                        }
+                        if preview_changed {
+                            rendered = crate::preview_table::reassemble_segments(&segments);
+                        }
                         let mut clicked_wikilink = None;
                         ui.ctx().output_mut(|o| {
                             o.commands.retain(|cmd| {
@@ -5895,7 +5948,7 @@ impl eframe::App for KotoshelfApp {
                         if let Some(target) = clicked_wikilink {
                             self.resolve_wiki_link_with_ctx(Some(ui.ctx()), &target);
                         }
-                        if response.response.changed() {
+                        if preview_changed {
                             let toggled = apply_checkbox_toggle(&mut self.tabs[i].content, &before, &rendered);
                             self.tabs[i].dirty = true;
                             // A checked box may belong to a line the
@@ -5936,14 +5989,24 @@ impl eframe::App for KotoshelfApp {
 
             if split_indices.len() >= 2 {
                 let n = split_indices.len();
+                let (pane_diffs, pane_alignments) = if self.split_diff_enabled || self.split_scroll_sync {
+                    self.compute_split_diffs(&split_indices)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 let mut move_swap: Option<(usize, usize)> = None;
                 let mut remove_idx: Option<usize> = None;
                 let mut activate_idx: Option<usize> = None;
+                let mut toggle_diff = false;
+                let mut toggle_scroll_sync = false;
+                let mut scroll_metrics: Vec<Option<SplitPaneScrollMetrics>> = Vec::with_capacity(n);
+                let is_dark_theme = self.highlighter.is_dark();
 
                 ui.columns(n, |cols| {
                     for (col_idx, &tab_idx) in split_indices.iter().enumerate() {
                         let col_ui = &mut cols[col_idx];
                         let is_active = self.active == Some(tab_idx);
+                        let tab_id = self.tabs.get(tab_idx).map(|t| t.id).unwrap_or(0);
                         let tab_name = self
                             .tabs
                             .get(tab_idx)
@@ -5955,6 +6018,11 @@ impl eframe::App for KotoshelfApp {
                                 }
                             })
                             .unwrap_or_default();
+                        let col_diff = if self.split_diff_enabled {
+                            pane_diffs.get(col_idx)
+                        } else {
+                            None
+                        };
 
                         let header_fill = if is_active {
                             col_ui.visuals().selection.bg_fill.gamma_multiply(0.35)
@@ -5974,6 +6042,30 @@ impl eframe::App for KotoshelfApp {
                                     );
                                     if title_btn.clicked() {
                                         activate_idx = Some(tab_idx);
+                                    }
+                                    if let Some(pd) = col_diff {
+                                        if pd.diff_line_count == 0 {
+                                            let ok_color = if is_dark_theme {
+                                                egui::Color32::from_rgb(63, 185, 80)
+                                            } else {
+                                                egui::Color32::from_rgb(26, 127, 55)
+                                            };
+                                            ui.label(egui::RichText::new("✓").small().color(ok_color))
+                                                .on_hover_text("比較対象と一致しています");
+                                        } else {
+                                            let diff_color = if is_dark_theme {
+                                                egui::Color32::from_rgb(227, 179, 65)
+                                            } else {
+                                                egui::Color32::from_rgb(154, 103, 0)
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!("≠{}", pd.diff_line_count))
+                                                    .small()
+                                                    .strong()
+                                                    .color(diff_color),
+                                            )
+                                            .on_hover_text(format!("{} 行に差分があります", pd.diff_line_count));
+                                        }
                                     }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -6005,18 +6097,86 @@ impl eframe::App for KotoshelfApp {
                                             {
                                                 move_swap = Some((col_idx, col_idx - 1));
                                             }
+                                            if col_idx == 0 {
+                                                let sync_label = if self.split_scroll_sync {
+                                                    "Sync: ON"
+                                                } else {
+                                                    "Sync: OFF"
+                                                };
+                                                if ui
+                                                    .selectable_label(self.split_scroll_sync, sync_label)
+                                                    .on_hover_text("並べて表示中のタブのスクロールを連動（対応する近い行を表示）")
+                                                    .clicked()
+                                                {
+                                                    toggle_scroll_sync = true;
+                                                }
+                                                let diff_label = if self.split_diff_enabled {
+                                                    "Diff: ON"
+                                                } else {
+                                                    "Diff: OFF"
+                                                };
+                                                if ui
+                                                    .selectable_label(self.split_diff_enabled, diff_label)
+                                                    .on_hover_text("並べて表示中の差分ハイライトを切り替え")
+                                                    .clicked()
+                                                {
+                                                    toggle_diff = true;
+                                                }
+                                            }
                                         },
                                     );
                                 });
                             });
                         col_ui.separator();
-                        self.show_editor_pane(col_ui, tab_idx);
+                        let pending_scroll_y = if self.split_scroll_sync {
+                            self.split_scroll_pending.remove(&tab_id)
+                        } else {
+                            None
+                        };
+                        let metrics = self.show_editor_pane(
+                            col_ui,
+                            tab_idx,
+                            col_diff,
+                            pending_scroll_y,
+                            self.split_scroll_sync || toggle_scroll_sync,
+                        );
+                        scroll_metrics.push(metrics);
                     }
                 });
 
+                let force_align_now = if toggle_scroll_sync {
+                    self.split_scroll_sync = !self.split_scroll_sync;
+                    if !self.split_scroll_sync {
+                        self.split_scroll_pending.clear();
+                        self.split_scroll_offsets.clear();
+                    }
+                    self.split_scroll_sync
+                } else {
+                    false
+                };
+                if self.split_scroll_sync {
+                    let force_leader_col = if force_align_now {
+                        self.active
+                            .and_then(|act| split_indices.iter().position(|&idx| idx == act))
+                            .or(Some(0))
+                    } else {
+                        None
+                    };
+                    if self.update_split_scroll_sync(
+                        &scroll_metrics,
+                        &pane_alignments,
+                        force_leader_col,
+                    ) {
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if toggle_diff {
+                    self.split_diff_enabled = !self.split_diff_enabled;
+                }
                 if let Some((a, b)) = move_swap {
                     if a < self.split_tab_ids.len() && b < self.split_tab_ids.len() {
                         self.split_tab_ids.swap(a, b);
+                        self.split_scroll_pending.clear();
                     }
                 }
                 if let Some(idx) = remove_idx {
@@ -6026,10 +6186,14 @@ impl eframe::App for KotoshelfApp {
                     self.active = Some(idx);
                     self.focus_pending = true;
                 }
-            } else if let Some(i) = self.active {
-                self.show_editor_pane(ui, i);
             } else {
-                ui.label("No file open");
+                self.split_scroll_pending.clear();
+                self.split_scroll_offsets.clear();
+                if let Some(i) = self.active {
+                    self.show_editor_pane(ui, i, None, None, false);
+                } else {
+                    ui.label("No file open");
+                }
             }
         });
 
@@ -6152,15 +6316,140 @@ impl KotoshelfApp {
         }
     }
     /// Renders a single editor pane for `self.tabs[i]` (used both in normal
+    /// Returns cached (or freshly computed) per-pane diffs and line alignments for the split tabs.
+    fn compute_split_diffs(
+        &mut self,
+        split_indices: &[usize],
+    ) -> (Vec<crate::diff::PaneDiff>, Vec<crate::diff::LineAlignment>) {
+        let key: Vec<(u64, u64)> = split_indices
+            .iter()
+            .filter_map(|&idx| {
+                self.tabs
+                    .get(idx)
+                    .map(|t| (t.id, crate::diff::content_hash(&t.content)))
+            })
+            .collect();
+        if let Some((cached_key, cached_diffs, cached_aligns)) = &self.split_diff_cache {
+            if cached_key == &key {
+                return (cached_diffs.clone(), cached_aligns.clone());
+            }
+        }
+        let contents: Vec<&str> = split_indices
+            .iter()
+            .filter_map(|&idx| self.tabs.get(idx).map(|t| t.content.as_str()))
+            .collect();
+        let (diffs, aligns) = crate::diff::compute_multi_pane_diffs_with_alignments(&contents);
+        self.split_diff_cache = Some((key, diffs.clone(), aligns.clone()));
+        (diffs, aligns)
+    }
+
+    /// Detects which split pane the user scrolled (if any) and queues aligned target vertical
+    /// scroll offsets for the other panes so corresponding/nearby lines stay lined up.
+    /// Returns `true` when any follower pane needs a repaint to apply its new scroll offset.
+    fn update_split_scroll_sync(
+        &mut self,
+        metrics: &[Option<SplitPaneScrollMetrics>],
+        alignments: &[crate::diff::LineAlignment],
+        force_leader_col: Option<usize>,
+    ) -> bool {
+        if metrics.len() < 2 {
+            return false;
+        }
+        let leader_col = if let Some(col) = force_leader_col {
+            if metrics.get(col).and_then(|m| m.as_ref()).is_some() {
+                Some(col)
+            } else {
+                None
+            }
+        } else {
+            let mut best: Option<(usize, f32)> = None;
+            for (col, m_opt) in metrics.iter().enumerate() {
+                let Some(m) = m_opt else { continue };
+                if m.applied_pending {
+                    continue;
+                }
+                if let Some(&prev_y) = self.split_scroll_offsets.get(&m.tab_id) {
+                    let delta = (m.offset_y - prev_y).abs();
+                    if delta > 0.5 && best.map(|(_, d)| delta > d).unwrap_or(true) {
+                        best = Some((col, delta));
+                    }
+                }
+            }
+            best.map(|(col, _)| col)
+        };
+
+        let Some(leader_col) = leader_col else {
+            for m in metrics.iter().flatten() {
+                self.split_scroll_offsets.insert(m.tab_id, m.offset_y);
+            }
+            return false;
+        };
+
+        let Some(leader) = metrics[leader_col].as_ref() else {
+            return false;
+        };
+        let leader_at_top = leader.offset_y <= 0.5;
+        let leader_at_bottom =
+            leader.max_offset_y > 0.5 && leader.offset_y >= leader.max_offset_y - 0.5;
+        let leader_line_pos = crate::diff::scroll_y_to_line_pos(
+            leader.offset_y,
+            &leader.line_ys,
+            leader.editor_bottom_y,
+        );
+
+        let mut any_queued = false;
+        self.split_scroll_offsets.insert(leader.tab_id, leader.offset_y);
+
+        for (other_col, m_opt) in metrics.iter().enumerate() {
+            if other_col == leader_col {
+                continue;
+            }
+            let Some(other) = m_opt else { continue };
+            let target_y = if leader_at_top {
+                0.0
+            } else if leader_at_bottom {
+                other.max_offset_y
+            } else {
+                let other_line_pos = crate::diff::map_line_pos_between_panes(
+                    alignments,
+                    leader_col,
+                    other_col,
+                    leader_line_pos,
+                );
+                crate::diff::line_pos_to_scroll_y(
+                    other_line_pos,
+                    &other.line_ys,
+                    other.editor_bottom_y,
+                    other.max_offset_y,
+                )
+            };
+            if (target_y - other.offset_y).abs() > 0.5 {
+                self.split_scroll_pending.insert(other.tab_id, target_y);
+                self.split_scroll_offsets.insert(other.tab_id, target_y);
+                any_queued = true;
+            } else {
+                self.split_scroll_offsets.insert(other.tab_id, other.offset_y);
+            }
+        }
+        any_queued
+    }
+
     /// single-tab mode and for each column in side-by-side split view).
-    fn show_editor_pane(&mut self, ui: &mut egui::Ui, i: usize) {
+    fn show_editor_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        pane_diff: Option<&crate::diff::PaneDiff>,
+        pending_scroll_y: Option<f32>,
+        collect_scroll_metrics: bool,
+    ) -> Option<SplitPaneScrollMetrics> {
         enum NavigationTarget {
             Wiki(String),
             Url(String),
         }
 
         if i >= self.tabs.len() {
-            return;
+            return None;
         }
         let extension = self.tabs[i]
             .path
@@ -6198,6 +6487,10 @@ impl KotoshelfApp {
         } else {
             None
         };
+        let is_dark = self.highlighter.is_dark();
+        let inline_diff_ranges: Vec<(usize, usize)> = pane_diff
+            .map(|pd| pd.inline_byte_ranges.clone())
+            .unwrap_or_default();
         let mut layouter = move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
             let mut job = highlighter.layout_job_live_with_wiki_targets(
                 buf.as_str(),
@@ -6208,6 +6501,9 @@ impl KotoshelfApp {
                 active_match,
                 known_wiki_targets,
             );
+            if !inline_diff_ranges.is_empty() {
+                job = crate::syntax::overlay_diff_highlights(job, &inline_diff_ranges, is_dark);
+            }
             job.wrap.max_width = if word_wrap { wrap_width } else { f32::INFINITY };
             ui.fonts_mut(|f| f.layout_job(job))
         };
@@ -6219,16 +6515,22 @@ impl KotoshelfApp {
             .map(|p| p.parent())
             .or_else(|| self.workspace_root().map(|(root, _)| root))
             .unwrap_or_else(|| TabPath::Local(PathBuf::new()));
-        let is_dark = self.highlighter.is_dark();
         let scroll_area = if word_wrap {
             egui::ScrollArea::vertical()
         } else {
             egui::ScrollArea::both()
         };
-        let (((click_target, propagate_target), rename_target), media_target) = scroll_area
+        let applied_pending = pending_scroll_y.is_some();
+        let scroll_area = if let Some(target_y) = pending_scroll_y {
+            scroll_area.vertical_scroll_offset(target_y)
+        } else {
+            scroll_area
+        };
+        let scroll_out = scroll_area
             .id_salt(("editor_scroll", tab_id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let content_top_y = ui.cursor().min.y;
                 let mut propagate_to_source: Option<(String, String)> = None;
                 let mut rename_to: Option<String> = None;
 
@@ -6320,6 +6622,10 @@ impl KotoshelfApp {
                     0.0
                 };
 
+                // Reserve a painter slot behind TextEdit so diff line backgrounds render under
+                // the text, selection, and cursor without washing out foreground colors.
+                let diff_bg_slot = ui.painter().add(egui::Shape::Noop);
+
                 let output = ui
                     .horizontal_top(|ui| {
                         if show_line_numbers {
@@ -6337,6 +6643,131 @@ impl KotoshelfApp {
                             .show(ui)
                     })
                     .inner;
+
+                let line_metrics = if collect_scroll_metrics {
+                    let editor_top_in_scroll = output.galley_pos.y - content_top_y;
+                    let mut line_ys = Vec::with_capacity(output.galley.rows.len().max(1));
+                    let mut start_of_logical_line = true;
+                    for placed in &output.galley.rows {
+                        if start_of_logical_line {
+                            line_ys.push(editor_top_in_scroll + placed.pos.y);
+                        }
+                        start_of_logical_line = placed.ends_with_newline;
+                    }
+                    let editor_bottom_y = output
+                        .galley
+                        .rows
+                        .last()
+                        .map(|r| editor_top_in_scroll + r.pos.y + r.row.size.y)
+                        .unwrap_or(editor_top_in_scroll);
+                    Some((line_ys, editor_bottom_y))
+                } else {
+                    None
+                };
+
+                if let Some(pd) = pane_diff {
+                    if output.response.changed() {
+                        // Trigger an immediate next frame so live diff highlights refresh right away
+                        // as soon as edits match or diverge.
+                        ui.ctx().request_repaint();
+                    }
+                    if pd.diff_line_count > 0 {
+                        let mut bg_shapes = Vec::new();
+                        let clip_rect = ui.clip_rect();
+                        let row_left = output.galley_pos.x;
+                        let row_right = output.response.rect.max.x.max(row_left + 1.0);
+                        let mut char_offset = 0usize;
+                        for (l_idx, raw_line) in self.tabs[i].content.split('\n').enumerate() {
+                            let line_char_len = raw_line.chars().count();
+                            let kind = pd
+                                .lines
+                                .get(l_idx)
+                                .copied()
+                                .unwrap_or(crate::diff::LineDiffKind::Equal);
+                            if kind != crate::diff::LineDiffKind::Equal {
+                                let start_rect = output
+                                    .galley
+                                    .pos_from_cursor(CCursor::new(char_offset))
+                                    .translate(output.galley_pos.to_vec2());
+                                let end_rect = output
+                                    .galley
+                                    .pos_from_cursor(CCursor::new(char_offset + line_char_len))
+                                    .translate(output.galley_pos.to_vec2());
+                                let y_min = start_rect.min.y;
+                                let y_max = end_rect.max.y.max(start_rect.max.y);
+                                if y_max >= clip_rect.min.y - 20.0 && y_min <= clip_rect.max.y + 20.0 {
+                                    let (bg_color, bar_color) = match kind {
+                                        crate::diff::LineDiffKind::Added => {
+                                            if is_dark {
+                                                (
+                                                    egui::Color32::from_rgba_unmultiplied(46, 160, 67, 38),
+                                                    egui::Color32::from_rgb(63, 185, 80),
+                                                )
+                                            } else {
+                                                (
+                                                    egui::Color32::from_rgba_unmultiplied(46, 160, 67, 32),
+                                                    egui::Color32::from_rgb(31, 136, 61),
+                                                )
+                                            }
+                                        }
+                                        crate::diff::LineDiffKind::Removed => {
+                                            if is_dark {
+                                                (
+                                                    egui::Color32::from_rgba_unmultiplied(248, 81, 73, 38),
+                                                    egui::Color32::from_rgb(248, 81, 73),
+                                                )
+                                            } else {
+                                                (
+                                                    egui::Color32::from_rgba_unmultiplied(248, 81, 73, 32),
+                                                    egui::Color32::from_rgb(207, 34, 46),
+                                                )
+                                            }
+                                        }
+                                        crate::diff::LineDiffKind::Modified => {
+                                            if is_dark {
+                                                (
+                                                    egui::Color32::from_rgba_unmultiplied(210, 153, 34, 34),
+                                                    egui::Color32::from_rgb(210, 153, 34),
+                                                )
+                                            } else {
+                                                (
+                                                    egui::Color32::from_rgba_unmultiplied(212, 167, 44, 34),
+                                                    egui::Color32::from_rgb(154, 103, 0),
+                                                )
+                                            }
+                                        }
+                                        crate::diff::LineDiffKind::Equal => unreachable!(),
+                                    };
+                                    bg_shapes.push(egui::Shape::rect_filled(
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(row_left, y_min),
+                                            egui::pos2(row_right, y_max),
+                                        ),
+                                        0.0,
+                                        bg_color,
+                                    ));
+                                    let bar_x = if show_line_numbers {
+                                        (output.galley_pos.x - 6.0).max(output.response.rect.min.x)
+                                    } else {
+                                        row_left
+                                    };
+                                    bg_shapes.push(egui::Shape::rect_filled(
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(bar_x, y_min),
+                                            egui::pos2(bar_x + 3.0, y_max),
+                                        ),
+                                        0.0,
+                                        bar_color,
+                                    ));
+                                }
+                            }
+                            char_offset += line_char_len + 1;
+                        }
+                        if !bg_shapes.is_empty() {
+                            ui.painter().set(diff_bg_slot, egui::Shape::Vec(bg_shapes));
+                        }
+                    }
+                }
 
                 if show_line_numbers {
                     let line_starts = workspace::line_starts(&self.tabs[i].content);
@@ -6705,9 +7136,18 @@ impl KotoshelfApp {
                         }
                     }
                 }
-                (((nav_target, propagate_to_source), rename_to), media_click_target)
-            })
-            .inner;
+                ((((nav_target, propagate_to_source), rename_to), media_click_target), line_metrics)
+            });
+        let ((((click_target, propagate_target), rename_target), media_target), line_metrics) =
+            scroll_out.inner;
+        let scroll_metrics = line_metrics.map(|(line_ys, editor_bottom_y)| SplitPaneScrollMetrics {
+            tab_id,
+            offset_y: scroll_out.state.offset.y,
+            max_offset_y: (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0),
+            line_ys,
+            editor_bottom_y,
+            applied_pending,
+        });
         if let Some(new_title) = rename_target {
             self.rename_tab_by_title(i, &new_title);
         }
@@ -6735,6 +7175,7 @@ impl KotoshelfApp {
                 }
             }
         }
+        scroll_metrics
     }
 }
 
@@ -8379,10 +8820,35 @@ mod tests {
             KotoshelfDirPolicy::AllowedWithGitignore
         );
         assert!(dir.join(".kotoshelf").is_dir());
-        assert!(dir.join(".kotoshelf").join("history").is_dir());
+        assert!(!dir.join(".kotoshelf").join("history").exists());
         assert!(dir.join(".kotoshelf").join("settings.json").is_file());
         let gitignore = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
         assert!(gitignore.lines().any(|l| l.trim() == ".kotoshelf/"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_local_file_does_not_create_kotoshelf_or_history_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "kotoshelf_no_history_on_save_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("note.md");
+        std::fs::write(&note, "v1").unwrap();
+
+        let mut app = KotoshelfApp::new();
+        app.open_workspace_at(dir.clone());
+        app.fs_write(&crate::tabs::TabPath::Local(note.clone()), "v2")
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "v2");
+        assert!(
+            !dir.join(".kotoshelf").exists(),
+            "saving a file must not create .kotoshelf or .kotoshelf/history"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8698,6 +9164,66 @@ mod tests {
         assert_eq!(expanded_traversal, "[[folder_index:../]]");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_scroll_sync_follows_aligned_lines_without_oscillation() {
+        use super::SplitPaneScrollMetrics;
+        let mut app = KotoshelfApp::new();
+        let left_text = "h0\nh1\nbody1\nbody2\nbody3"; // 5 lines
+        let right_text = "h0\nh1\nins1\nins2\nins3\nins4\nbody1\nbody2\nbody3"; // 9 lines
+        let (_diffs, alignments) =
+            crate::diff::compute_multi_pane_diffs_with_alignments(&[left_text, right_text]);
+
+        // Assume uniform 20px line height starting at y=0
+        let left_ys: Vec<f32> = (0..5).map(|i| i as f32 * 20.0).collect();
+        let right_ys: Vec<f32> = (0..9).map(|i| i as f32 * 20.0).collect();
+
+        let make_metrics = |tab_id: u64, offset_y: f32, max_y: f32, ys: &[f32], applied: bool| {
+            Some(SplitPaneScrollMetrics {
+                tab_id,
+                offset_y,
+                max_offset_y: max_y,
+                line_ys: ys.to_vec(),
+                editor_bottom_y: ys.len() as f32 * 20.0,
+                applied_pending: applied,
+            })
+        };
+
+        // Frame 1: initial baseline at offset 0 on both panes -> nothing queued
+        let m1 = vec![
+            make_metrics(1, 0.0, 200.0, &left_ys, false),
+            make_metrics(2, 0.0, 300.0, &right_ys, false),
+        ];
+        assert!(!app.update_split_scroll_sync(&m1, &alignments, None));
+        assert!(app.split_scroll_pending.is_empty());
+
+        // Frame 2: user scrolls left pane to line 2 ('body1', y = 40.0)
+        // -> right pane should jump to its matching line 6 ('body1', y = 120.0)
+        let m2 = vec![
+            make_metrics(1, 40.0, 200.0, &left_ys, false),
+            make_metrics(2, 0.0, 300.0, &right_ys, false),
+        ];
+        assert!(app.update_split_scroll_sync(&m2, &alignments, None));
+        let queued_right = app.split_scroll_pending.remove(&2).expect("right pane must follow");
+        assert!((queued_right - 120.0).abs() < 0.5, "expected ~120.0, got {queued_right}");
+
+        // Frame 3: right pane applies pending offset (120.0) with applied_pending=true -> no ping-pong back to left
+        let m3 = vec![
+            make_metrics(1, 40.0, 200.0, &left_ys, false),
+            make_metrics(2, 120.0, 300.0, &right_ys, true),
+        ];
+        assert!(!app.update_split_scroll_sync(&m3, &alignments, None));
+        assert!(app.split_scroll_pending.is_empty());
+
+        // Frame 4: user scrolls right pane back to line 1 ('h1', y = 20.0) -> left follows to line 1 (y = 20.0)
+        let m4 = vec![
+            make_metrics(1, 40.0, 200.0, &left_ys, false),
+            make_metrics(2, 20.0, 300.0, &right_ys, false),
+        ];
+        assert!(app.update_split_scroll_sync(&m4, &alignments, None));
+        let queued_left = app.split_scroll_pending.remove(&1).expect("left pane must follow");
+        assert!((queued_left - 20.0).abs() < 0.5, "expected ~20.0, got {queued_left}");
     }
 }
 
